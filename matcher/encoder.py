@@ -32,7 +32,10 @@ class EncoderError(Exception):
 
 def encode_constraint(value):
     """Convert a constraint to an integer that fits the constraint matrix."""
-    constraint = float(value)
+    try:
+        constraint = float(value)
+    except (TypeError, ValueError):
+        constraint = float("nan")
     if (
         not constraint.is_integer()
         or not MIN_CONSTRAINT <= constraint <= MAX_CONSTRAINT
@@ -59,7 +62,7 @@ class Encoder:
      - `constraints`:
          a list of triples, formatted as follows:
          (<str paper_ID>, <str reviewer_ID>, <int [-1, 0, or 1]>)
-         OR a (papers, reviewers) matrix of those values.
+         OR a (papers, reviewers) int8 matrix of those values.
 
      - `scores_by_type`:
          a mapping, keyed on string IDs representing score 'types',
@@ -228,9 +231,18 @@ class Encoder:
             if weights is not None:
                 weights[index] += (row != 0) * weight
 
+    def _check_shape(self, matrix):
+        if matrix.shape != self.matrix_shape:
+            raise EncoderError(
+                "Matrix of shape {} must be papers x reviewers: {}".format(
+                    matrix.shape, self.matrix_shape
+                )
+            )
+
     def _encode_scores(self, scores):
         """return a matrix containing unweighted scores."""
         if isinstance(scores, np.ndarray):
+            self._check_shape(scores)
             return scores
 
         default = scores.get("default", 0)
@@ -251,6 +263,13 @@ class Encoder:
         return a matrix containing constraint values. label should have no bearing on the outcome.
         """
         if isinstance(constraints, np.ndarray):
+            self._check_shape(constraints)
+            if constraints.dtype != CONSTRAINT_DTYPE:
+                raise EncoderError(
+                    "Constraint matrix must be {}, not {}".format(
+                        np.dtype(CONSTRAINT_DTYPE), constraints.dtype
+                    )
+                )
             return constraints
 
         constraint_matrix = np.zeros(self.matrix_shape, dtype=CONSTRAINT_DTYPE)

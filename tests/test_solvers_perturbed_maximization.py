@@ -711,3 +711,19 @@ def test_identical_costs():
     )
     for _ in range(1000):
         check_test_solution(solver, T=1)
+
+
+def test_constraints_of_the_encoder_are_not_changed():
+    """Pairs without a score are conflicts for this solver only."""
+    constraints = np.array([[0, 1], [-1, 0]], dtype=np.int8)
+    scores = np.array([[0.0, -1.0], [-1.0, -1.0]])
+
+    solver = PerturbedMaximizationSolver(
+        [0, 0],
+        [2, 2],
+        [1, 1],
+        encoder(scores, constraints, np.ones((2, 2)), 0.0),
+    )
+
+    assert solver.constraint_matrix.tolist() == [[-1, 1], [-1, 0]]
+    assert constraints.tolist() == [[0, 1], [-1, 0]]

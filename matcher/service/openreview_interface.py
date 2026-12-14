@@ -4,6 +4,7 @@ import ast
 import openreview
 import logging
 import json
+import threading
 from collections.abc import Mapping
 
 import numpy as np
@@ -463,6 +464,8 @@ class BaseConfigNoteInterface:
         Return a (papers, reviewers) matrix with the value of each edge. Every
         request writes its edges to the matrix before it finishes, because the
         edges of a whole invitation take many times the memory of the matrix.
+        For the same reason no edges are requested after an error: each error
+        keeps the edges of its paper until all the requests finish.
         """
         self.logger.debug(f"Get edges for invitation id={edge_invitation_id}")
 
@@ -474,21 +477,29 @@ class BaseConfigNoteInterface:
             (len(self.papers), len(self.reviewers)), default, dtype=dtype
         )
 
+        failed = threading.Event()
+
         def load_paper_edges(paper_id):
-            grouped_edges = self.client.get_grouped_edges(
-                groupby="head",
-                invitation=edge_invitation_id,
-                head=paper_id,
-                select="head,tail,label,weight",
-                domain=self.config_note.domain,
-            )
-            if not grouped_edges:
+            if failed.is_set():
                 return
-            row = matrix[paper_indexes[paper_id]]
-            for edge in grouped_edges[0].get("values", []):
-                reviewer_index = reviewer_indexes.get(edge.get("tail"))
-                if reviewer_index is not None:
-                    row[reviewer_index] = edge_to_value(edge)
+            try:
+                grouped_edges = self.client.get_grouped_edges(
+                    groupby="head",
+                    invitation=edge_invitation_id,
+                    head=paper_id,
+                    select="head,tail,label,weight",
+                    domain=self.config_note.domain,
+                )
+                if not grouped_edges:
+                    return
+                row = matrix[paper_indexes[paper_id]]
+                for edge in grouped_edges[0].get("values", []):
+                    reviewer_index = reviewer_indexes.get(edge.get("tail"))
+                    if reviewer_index is not None:
+                        row[reviewer_index] = edge_to_value(edge)
+            except Exception:
+                failed.set()
+                raise
 
         openreview.tools.concurrent_requests(
             load_paper_edges,
@@ -524,7 +535,7 @@ class BaseConfigNoteInterface:
         if not isinstance(score, float) and not isinstance(score, int):
             try:
                 score = float(score)
-            except ValueError:
+            except (TypeError, ValueError):
                 raise EncoderError(
                     "Edge has weight that is neither float nor int: {}, type {}".format(
                         edge.get("weight"), type(edge.get("weight"))

@@ -53,9 +53,10 @@ def test_unknown_or_missing_label_is_reported(values):
         interface.scores_by_type[BID]
 
 
-def test_non_numeric_weight_is_reported():
+@pytest.mark.parametrize("values", [{"weight": "high"}, {}])
+def test_missing_or_non_numeric_weight_is_reported(values):
     interface = make_interface(
-        {(AFFINITY, "paper0"): [edge("paper0", "~Reviewer0", weight="high")]}
+        {(AFFINITY, "paper0"): [edge("paper0", "~Reviewer0", **values)]}
     )
 
     with pytest.raises(EncoderError, match="neither float nor int"):
@@ -74,7 +75,7 @@ def test_conflicts_are_loaded_into_a_one_byte_matrix():
     assert interface.constraints.tolist() == [[0, -1, 0], [0, 0, 1]]
 
 
-@pytest.mark.parametrize("weight", [300, -0.5])
+@pytest.mark.parametrize("weight", [300, -0.5, "high", None])
 def test_unsupported_conflict_is_reported(weight):
     interface = make_interface(
         {(CONFLICT, "paper0"): [edge("paper0", "~Reviewer1", weight=weight)]}
@@ -122,6 +123,23 @@ def test_loading_does_not_hold_the_raw_scores():
     raw_scores_size = papers * reviewers * 200
     assert retained < 2 * matrix.nbytes
     assert peak < raw_scores_size / 2
+
+
+def test_loading_stops_at_the_first_invalid_score():
+    """
+    Each error keeps the edges of its paper in memory until all the requests
+    finish, so an error in every paper would hold the whole invitation.
+    """
+    papers = 200
+    interface = make_interface(
+        lambda invitation, head: [edge(head, "~Reviewer0", weight="high")],
+        papers=papers,
+    )
+
+    with pytest.raises(EncoderError, match="neither float nor int"):
+        interface.scores_by_type[AFFINITY]
+
+    assert len(interface.client.requested_invitations) < papers / 2
 
 
 def test_memory_is_logged_after_each_load(caplog):

@@ -617,6 +617,7 @@ def test_encoder_keeps_one_score_matrix_and_small_constraints(
         tracemalloc.stop()
 
     assert encoder.prob_limit_matrix.shape == (300, 400)
+    assert (encoder.prob_limit_matrix == 0.5).all()
     assert retained < 1.3 * score_matrix_size
     assert peak < peak_limit * score_matrix_size
 
@@ -643,9 +644,24 @@ def test_encoder_constraint_values(value, encoded):
     assert encoder.constraint_matrix.tolist() == [[encoded]]
 
 
-@pytest.mark.parametrize("value", [-129, 128, 300.0, 0.9, -0.5, float("nan")])
+@pytest.mark.parametrize("value", [-129, 128, 300.0, 0.9, -0.5, float("nan"), None, "", "high"])
 def test_encoder_rejects_unsupported_constraints(value):
     with pytest.raises(
         EncoderError, match="must be a whole number between -128 and 127"
     ):
         Encoder(["r0"], ["p0"], [("p0", "r0", value)], {}, {})
+
+
+@pytest.mark.parametrize("shape", [(1, 3), (2, 1), (3, 2)])
+def test_encoder_rejects_matrices_of_another_shape(shape):
+    reviewers, papers = ["r0", "r1", "r2"], ["p0", "p1"]
+
+    with pytest.raises(EncoderError, match="papers x reviewers"):
+        Encoder(reviewers, papers, [], {"a": np.ones(shape)}, {"a": 1})
+    with pytest.raises(EncoderError, match="papers x reviewers"):
+        Encoder(reviewers, papers, np.zeros(shape, dtype=np.int8), {}, {})
+
+
+def test_encoder_rejects_constraint_matrices_of_another_type():
+    with pytest.raises(EncoderError, match="int8"):
+        Encoder(["r0"], ["p0"], np.array([[0.9]]), {}, {})
