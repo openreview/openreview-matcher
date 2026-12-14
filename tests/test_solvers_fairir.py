@@ -998,3 +998,14 @@ def test_solvers_fairir_no_demand():
     Purpose: A match whose papers need no reviewers has no assignments.
     """
     assert fairir([[0.9, 0.5]], [0]).solve().tolist() == [[0, 0]]
+
+
+def test_solvers_fairir_exact_step_restores_dropped_fairness():
+    """
+    Purpose: Rounding drops the fairness of papers with few fractions, but
+    the exact step tries to reach the makespan for all of its papers.
+    """
+    solver = fairir([[0.9, 0.4], [0.5, 0.05]], [1, 1])
+    solver.m.remove(solver.makespan_constraints.pop(1))
+
+    assert solve_exactly(solver, [0, 1], makespan=0.4) == [[1], [0]]
