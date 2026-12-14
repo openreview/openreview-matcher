@@ -94,6 +94,14 @@ The server and the worker connect to Redis with `REDIS_ADDR`, `REDIS_PORT`, `RED
 The worker leaves its Redis connections unnamed. bullmq would name them with `CLIENT SETNAME`, which Redis servers such as Google Cloud Memorystore reject because they disable the `CLIENT` command.
 
 The queues can be inspected with any BullMQ dashboard, such as [Taskforce](https://taskforce.sh) or [bull-board](https://github.com/felixmosh/bull-board), pointed at the `BULLMQ_PREFIX` prefix. Each job is named after its type, match group and configuration title, e.g. `matching: ICLR.cc/2027/Conference/Reviewers (reviewer-matching)`.
+### Memory
+A matching job holds matrices with a value for every paper and reviewer, so its memory grows with papers x reviewers and not only with the number of scores. Loading and encoding the scores peaks at about 18 bytes per pair, whatever the number of score types, or about 34 when scores are normalized. The solver's own memory comes on top. Each job logs its current and peak memory after loading each invitation, after encoding and after solving.
+
+To measure loading and encoding for a given size, with generated scores:
+```
+python benchmarks/memory.py --papers 3000 --reviewers 3500 --coverage 0.1
+```
+
 ### Configuration
 Configuration files are located in `/matcher/service/config`. When started, the server will search for a `.cfg` file in `/matcher/service/config` that matches the environment variable `FLASK_ENV`, and will default to the values in `default.cfg`.
 

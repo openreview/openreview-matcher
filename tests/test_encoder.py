@@ -3,7 +3,10 @@ Unit test suite for `matcher/encoder.py`
 """
 
 import itertools
+import tracemalloc
+import weakref
 from collections import namedtuple
+from collections.abc import Mapping
 
 import pytest
 import numpy as np
@@ -60,17 +63,8 @@ def test_encoder_basic(encoder_context):
         reviewers, papers, constraints, scores_by_type, weight_by_type
     )
 
-    # all values in the bids matrix should be 1.0
-    encoded_bid_matrix = encoder.score_matrices["mock/-/bid_edge"]
-    correct_bid_matrix = np.ones(matrix_shape)
-    assert encoded_bid_matrix.shape == correct_bid_matrix.shape
-    assert (encoded_bid_matrix == correct_bid_matrix).all()
-
-    # all values in the score matrix should be 0.5
-    encoded_score_matrix = encoder.score_matrices["mock/-/score_edge"]
-    correct_score_matrix = np.full(matrix_shape, 0.5, dtype=float)
-    assert encoded_score_matrix.shape == correct_score_matrix.shape
-    assert (encoded_score_matrix == correct_score_matrix).all()
+    assert encoder.aggregate_score_matrix.shape == matrix_shape
+    assert (encoder.aggregate_score_matrix == 1.5).all()
 
     mock_solution = np.asarray([[1, 0, 0, 0], [0, 1, 0, 1], [0, 0, 1, 0]])
 
@@ -216,31 +210,6 @@ def test_encoder_weighting(encoder_context):
     encoder = Encoder(
         reviewers, papers, constraints, scores_by_type, weight_by_type
     )
-
-    # all values in the score matrix should be 0.5, because they're unweighted
-    encoded_score_matrix = encoder.score_matrices["mock/-/score_edge"]
-    correct_score_matrix = np.full(matrix_shape, 0.5, dtype=float)
-    assert encoded_score_matrix.shape == correct_score_matrix.shape
-    assert (encoded_score_matrix == correct_score_matrix).all()
-
-    # all values in the bids matrix should be 1.0, because they're unweighted
-    encoded_bid_matrix = encoder.score_matrices["mock/-/bid_edge"]
-    correct_bid_matrix = np.full(matrix_shape, 1.0, dtype=float)
-    assert encoded_bid_matrix.shape == correct_bid_matrix.shape
-    assert (encoded_bid_matrix == correct_bid_matrix).all()
-
-    # all values in the recommendations matrix should be 5, because they're unweighted
-    encoded_recommendations_matrix = encoder.score_matrices[
-        "mock/-/recommendation"
-    ]
-    correct_recommendations_matrix = np.full(matrix_shape, 5, dtype=float)
-    assert (
-        encoded_recommendations_matrix.shape
-        == correct_recommendations_matrix.shape
-    )
-    assert (
-        encoded_recommendations_matrix == correct_recommendations_matrix
-    ).all()
 
     # all values in the aggregate score matrix should be:
     #   (0.5 * -20) + (1.0 * 1.5) + (5 * 0.5) = -6.0
@@ -547,3 +516,136 @@ def test_encoder_no_papers(encoder_context):
         )
 
     assert "Papers List can not be empty." == str(exc.value)
+
+
+def test_encoder_accepts_matrices_without_changing_them(encoder_context):
+    papers, reviewers, matrix_shape = encoder_context()
+    scores = np.arange(12, dtype=float).reshape(matrix_shape)
+    expected_constraints = [[0, 0, 0, 0], [0, 0, -1, 0], [0, 0, 0, 1]]
+    constraints = np.array(expected_constraints, dtype=np.int8)
+
+    encoder = Encoder(
+        reviewers, papers, constraints, {"affinity": scores}, {"affinity": 2}
+    )
+
+    expected = np.arange(12).reshape(matrix_shape)
+    assert (encoder.aggregate_score_matrix == expected * 2).all()
+    assert encoder.constraint_matrix.tolist() == expected_constraints
+    assert constraints.tolist() == expected_constraints
+    assert (scores == expected).all()
+
+
+def test_encoder_normalization_counts_negative_scores():
+    encoder = Encoder(
+        ["r0"],
+        ["p0"],
+        [],
+        {"bid": np.array([[-1.0]]), "affinity": np.array([[1.0]])},
+        {"bid": 0.8, "affinity": 0.2},
+        ["bid", "affinity"],
+    )
+
+    assert encoder.aggregate_score_matrix[0, 0] == pytest.approx(-0.6)
+
+
+@pytest.mark.parametrize("normalization_types", [[], ["a", "b", "c"]])
+def test_encoder_frees_each_score_matrix_before_loading_the_next(
+    encoder_context, normalization_types
+):
+    papers, reviewers, matrix_shape = encoder_context()
+
+    class TrackedScores(Mapping):
+        loaded = []
+        alive_at_load = []
+
+        def __iter__(self):
+            return iter("abc")
+
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, score_type):
+            self.alive_at_load.append(
+                sum(matrix() is not None for matrix in self.loaded)
+            )
+            matrix = np.ones(matrix_shape)
+            self.loaded.append(weakref.ref(matrix))
+            return matrix
+
+    scores = TrackedScores()
+    encoder = Encoder(
+        reviewers,
+        papers,
+        [],
+        scores,
+        {"a": 1, "b": 1, "c": 1},
+        normalization_types,
+    )
+
+    assert scores.alive_at_load == [0, 0, 0]
+    assert all(matrix() is None for matrix in scores.loaded)
+    expected = 1 if normalization_types else 3
+    assert (encoder.aggregate_score_matrix == expected).all()
+
+
+@pytest.mark.parametrize(
+    "normalization_types, peak_limit", [([], 1.5), (["a", "b", "c"], 3.5)]
+)
+def test_encoder_keeps_one_score_matrix_and_small_constraints(
+    normalization_types, peak_limit
+):
+    papers = list(range(300))
+    reviewers = list(range(400))
+    score_matrix_size = len(papers) * len(reviewers) * 8
+    scores_by_type = {
+        name: np.ones((len(papers), len(reviewers))) for name in "abc"
+    }
+
+    tracemalloc.start()
+    try:
+        encoder = Encoder(
+            reviewers,
+            papers,
+            [],
+            scores_by_type,
+            {"a": 1, "b": 1, "c": 1},
+            normalization_types,
+            probability_limits=0.5,
+        )
+        retained, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert encoder.prob_limit_matrix.shape == (300, 400)
+    assert retained < 1.3 * score_matrix_size
+    assert peak < peak_limit * score_matrix_size
+
+
+def test_encoder_cost_matrix_is_scaled_negative_score():
+    encoder = Encoder(
+        ["r0", "r1"],
+        ["p0"],
+        [],
+        {"affinity": {"edges": [("p0", "r0", 0.25)]}},
+        {"affinity": 1},
+    )
+
+    assert encoder.cost_matrix.tolist() == [[-25, 0]]
+    assert encoder.cost_matrix is encoder.cost_matrix
+
+
+@pytest.mark.parametrize(
+    "value, encoded", [(-128, -128), (127, 127), (1.0, 1), ("-1", -1)]
+)
+def test_encoder_constraint_values(value, encoded):
+    encoder = Encoder(["r0"], ["p0"], [("p0", "r0", value)], {}, {})
+
+    assert encoder.constraint_matrix.tolist() == [[encoded]]
+
+
+@pytest.mark.parametrize("value", [-129, 128, 300.0, 0.9, -0.5, float("nan")])
+def test_encoder_rejects_unsupported_constraints(value):
+    with pytest.raises(
+        EncoderError, match="must be a whole number between -128 and 127"
+    ):
+        Encoder(["r0"], ["p0"], [("p0", "r0", value)], {}, {})

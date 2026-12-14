@@ -4,10 +4,41 @@ import ast
 import openreview
 import logging
 import json
+from collections.abc import Mapping
+
+import numpy as np
 from tqdm import tqdm
-from matcher.encoder import EncoderError
+from matcher.encoder import (
+    CONSTRAINT_DTYPE,
+    EncoderError,
+    encode_constraint,
+)
 from matcher.core import MatcherError, MatcherStatus
+from matcher.memory import log_memory
 from openreview.api import Note
+
+
+class ScoreMatrices(Mapping):
+    """
+    The score matrices keyed by score invitation. Reading one requests its
+    edges from the API every time: they are not kept, because the matrices of
+    a large venue take several GiB each.
+    """
+
+    def __init__(self, score_types, load):
+        self._score_types = score_types
+        self._load = load
+
+    def __getitem__(self, score_type):
+        if score_type not in self._score_types:
+            raise KeyError(score_type)
+        return self._load(score_type)
+
+    def __iter__(self):
+        return iter(self._score_types)
+
+    def __len__(self):
+        return len(self._score_types)
 
 
 class BaseConfigNoteInterface:
@@ -224,12 +255,11 @@ class BaseConfigNoteInterface:
     @property
     def constraints(self):
         if self._constraints is None:
-            self._constraints = [
-                (edge["head"], edge["tail"], edge["weight"])
-                for edge in self._get_all_edges(
-                    self.config_note.content["conflicts_invitation"]
-                )
-            ]
+            self._constraints = self._load_edge_matrix(
+                self.config_note.content["conflicts_invitation"],
+                lambda edge: encode_constraint(edge.get("weight")),
+                dtype=CONSTRAINT_DTYPE,
+            )
         return self._constraints
 
     @property
@@ -287,41 +317,19 @@ class BaseConfigNoteInterface:
 
     @property
     def scores_by_type(self):
-        scores_specification = self.config_note.content.get(
-            "scores_specification", {}
+        return ScoreMatrices(
+            self.config_note.content.get("scores_specification", {}),
+            self._load_score_matrix,
         )
 
-        if not self._scores_by_type and scores_specification:
-            edges_by_invitation = {}
-            defaults_by_invitation = {}
-            for invitation_id, spec in scores_specification.items():
-                edges_by_invitation[invitation_id] = self._get_all_edges(
-                    invitation_id
-                )
-                defaults_by_invitation[invitation_id] = spec.get("default", 0)
-
-            translate_maps = {
-                inv_id: score_spec["translate_map"]
-                for inv_id, score_spec in scores_specification.items()
-                if "translate_map" in score_spec
-            }
-
-            for inv_id, edges in edges_by_invitation.items():
-                invitation_edges = [
-                    (
-                        edge["head"],
-                        edge["tail"],
-                        self._edge_to_score(
-                            edge, translate_map=translate_maps.get(inv_id)
-                        ),
-                    )
-                    for edge in edges
-                ]
-                self._scores_by_type[inv_id] = {
-                    "default": defaults_by_invitation[inv_id],
-                    "edges": invitation_edges,
-                }
-        return self._scores_by_type
+    def _load_score_matrix(self, invitation_id):
+        spec = self.config_note.content["scores_specification"][invitation_id]
+        translate_map = spec.get("translate_map")
+        return self._load_edge_matrix(
+            invitation_id,
+            lambda edge: self._edge_to_score(edge, translate_map),
+            default=spec.get("default", 0),
+        )
 
     @property
     def weight_by_type(self):
@@ -448,12 +456,25 @@ class BaseConfigNoteInterface:
 
         return minimums, maximums
 
-    def _get_all_edges(self, edge_invitation_id):
-        """Helper function for retrieving and parsing all edges in bulk"""
-
+    def _load_edge_matrix(
+        self, edge_invitation_id, edge_to_value, default=0, dtype=float
+    ):
+        """
+        Return a (papers, reviewers) matrix with the value of each edge. Every
+        request writes its edges to the matrix before it finishes, because the
+        edges of a whole invitation take many times the memory of the matrix.
+        """
         self.logger.debug(f"Get edges for invitation id={edge_invitation_id}")
 
-        def get_paper_edges(paper_id):
+        paper_indexes = {paper: i for i, paper in enumerate(self.papers)}
+        reviewer_indexes = {
+            reviewer: i for i, reviewer in enumerate(self.reviewers)
+        }
+        matrix = np.full(
+            (len(self.papers), len(self.reviewers)), default, dtype=dtype
+        )
+
+        def load_paper_edges(paper_id):
             grouped_edges = self.client.get_grouped_edges(
                 groupby="head",
                 invitation=edge_invitation_id,
@@ -461,54 +482,42 @@ class BaseConfigNoteInterface:
                 select="head,tail,label,weight",
                 domain=self.config_note.domain,
             )
-            if grouped_edges and 'values' in grouped_edges[0]:
-                return grouped_edges[0]['values']
-            else:
-                return []
+            if not grouped_edges:
+                return
+            row = matrix[paper_indexes[paper_id]]
+            for edge in grouped_edges[0].get("values", []):
+                reviewer_index = reviewer_indexes.get(edge.get("tail"))
+                if reviewer_index is not None:
+                    row[reviewer_index] = edge_to_value(edge)
 
-        result = openreview.tools.concurrent_requests(
-            get_paper_edges,
-            self.papers, 
-            desc=f"Retrieving edges for {edge_invitation_id}"
+        openreview.tools.concurrent_requests(
+            load_paper_edges,
+            self.papers,
+            desc=f"Retrieving edges for {edge_invitation_id}",
         )
-
-        all_edges = []
-        all_reviewers = {r: r for r in self.reviewers}
-
-        for edges in result:
-            for edge in edges:
-                if 'tail' in edge and edge['tail'] in all_reviewers:
-                    all_edges.append(
-                        {
-                            "invitation": edge_invitation_id,
-                            "head": edge.get('head'),
-                            "tail": edge.get('tail'),
-                            "weight": edge.get('weight'),
-                            "label": edge.get('label'),
-                        }
-                    )
 
         self.logger.debug(
             f"Finished getting edges for invitation id={edge_invitation_id}"
         )
+        log_memory(self.logger, f"loading {edge_invitation_id}")
 
-        return all_edges
+        return matrix
 
     def _edge_to_score(self, edge, translate_map=None):
         """
-        Given an openreview.Edge, and a mapping defined by `translate_map`,
+        Given an edge, and a mapping defined by `translate_map`,
         return a numeric score, given an Edge.
         """
 
-        score = edge["weight"]
+        score = edge.get("weight")
 
         if translate_map:
             try:
-                score = translate_map[edge["label"]]
+                score = translate_map[edge.get("label")]
             except KeyError:
                 raise EncoderError(
                     "Cannot translate label {} to score. Valid labels are: {}".format(
-                        edge["label"], translate_map.keys()
+                        edge.get("label"), translate_map.keys()
                     )
                 )
 
@@ -518,7 +527,7 @@ class BaseConfigNoteInterface:
             except ValueError:
                 raise EncoderError(
                     "Edge has weight that is neither float nor int: {}, type {}".format(
-                        edge["weight"], type(edge["weight"])
+                        edge.get("weight"), type(edge.get("weight"))
                     )
                 )
 
@@ -596,7 +605,6 @@ class ConfigNoteInterfaceV1(BaseConfigNoteInterface):
         # Lazy variables
         self._reviewers = None
         self._papers = None
-        self._scores_by_type = {}
         self._minimums = None
         self._maximums = None
         self._demands = None
@@ -799,7 +807,6 @@ class ConfigNoteInterfaceV2(BaseConfigNoteInterface):
         # Lazy variables
         self._reviewers = None
         self._papers = None
-        self._scores_by_type = {}
         self._minimums = None
         self._maximums = None
         self._demands = None
