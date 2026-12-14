@@ -243,7 +243,7 @@ class Encoder:
         """return a matrix containing unweighted scores."""
         if isinstance(scores, np.ndarray):
             self._check_shape(scores)
-            return scores
+            return np.asarray(scores, dtype=float)
 
         default = scores.get("default", 0)
         edges = scores.get("edges", [])

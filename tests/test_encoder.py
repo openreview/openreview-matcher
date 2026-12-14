@@ -669,3 +669,11 @@ def test_encoder_rejects_matrices_of_another_shape(shape):
 def test_encoder_rejects_constraint_matrices_of_another_type():
     with pytest.raises(EncoderError, match="int8"):
         Encoder(["r0"], ["p0"], np.array([[0.9]]), {}, {})
+
+
+def test_encoder_weights_integer_score_matrices_without_overflow():
+    scores = np.array([[100, 1]], dtype=np.int8)
+
+    encoder = Encoder(["r0", "r1"], ["p0"], [], {"a": scores}, {"a": 2})
+
+    assert encoder.aggregate_score_matrix.tolist() == [[200, 2]]
