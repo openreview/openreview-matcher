@@ -579,13 +579,13 @@ class FairIR(Basic):
         reviewer. The others can only take one who needs a minimum load.
         """
         reviewers = sorted({i for p in papers for i in self.reviewers_by_paper[p]})
-        neighbors = {
+        candidates = {
             p: None for i in reviewers
             for p in self._papers_assigned_to(i, integral_assignments)
         }
         for i in reviewers:
-            neighbors.update(dict.fromkeys(self.papers_by_reviewer[i]))
-        neighbors = [p for p in neighbors if p not in papers]
+            candidates.update(dict.fromkeys(self.papers_by_reviewer[i]))
+        neighbors = [p for p in candidates if p not in papers]
         if not neighbors:
             return set()
 
@@ -600,7 +600,6 @@ class FairIR(Basic):
         return papers | (added or {neighbors[0]})
 
     def _exact_model(self, papers, integral_assignments):
-        """Return an integer model of the papers and its variables by (reviewer, paper)."""
         model = Model()
         model.setParam('OutputFlag', 0)
         model.setParam('TimeLimit', EXACT_TIME_LIMIT)
@@ -644,6 +643,5 @@ class FairIR(Basic):
         return model, exact_vars
 
     def _constraints_of(self, reviewer, paper):
-        """Return the constraints of the LP that a pair is in, with its coefficients."""
         column = self.m.getCol(self._paper_var(reviewer, paper))
         return [(column.getConstr(k), column.getCoeff(k)) for k in range(column.size())]
