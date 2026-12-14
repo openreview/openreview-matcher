@@ -78,14 +78,6 @@ class Basic(object):
         """The name of the variable corresponding to reviewer i and paper j."""
         return "x_" + str(i) + "," + str(j)
 
-    @staticmethod
-    def indices_of_var(v):
-        """Get the indices associated with a particular var_name (above)."""
-        name = v.varName
-        indices = name[2:].split(',')
-        i, j = int(indices[0]), int(indices[1])
-        return i, j
-
     def solve(self):
         """Solve the ILP.
         If we were not able to solve the ILP optimally or suboptimally, then
