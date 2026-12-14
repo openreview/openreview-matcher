@@ -682,6 +682,10 @@ def test_solvers_fairir_drops_fairness_of_papers_with_few_fractions():
     assert sorted(fractional_by_paper) == [0, 1]
     assert can_progress
     assert solver.makespan_constraints == {}
+    assert not any(
+        constraint.ConstrName.startswith("ms")
+        for constraint in solver.m.getConstrs()
+    )
 
 
 @pytest.mark.parametrize(
@@ -767,7 +771,8 @@ def test_solvers_fairir_gurobi_failure(makespan):
     Purpose: A failure of Gurobi is not reported as a match without solution.
     """
     solver = fairir([[0.9, 0.5]], [1], thresh=makespan)
-    model, solver.m = solver.m, Mock(Status=GRB.NUMERIC)
+    # Gurobi frees a model that nothing refers to.
+    _model, solver.m = solver.m, Mock(Status=GRB.NUMERIC)
 
     with pytest.raises(RuntimeError, match=f"status {GRB.NUMERIC}"):
         solver.solve()
@@ -779,6 +784,7 @@ def test_solvers_fairir_exact_step_uses_best_solution_in_time():
     """
     solver = fairir([[0.9, 0.8, 0.1]], [2])
     exact_model = solver._exact_model
+    # Gurobi frees a model that nothing refers to.
     models = []
 
     def out_of_time(*args):
@@ -938,3 +944,57 @@ def test_solvers_fairir_exact_step_puts_fairness_before_score():
     solver = fairir([[0.5, 0.499], [0.9, 0.5]], [1, 1])
 
     assert solve_exactly(solver, [0, 1], makespan=0.5) == [[0], [1]]
+
+
+def test_solvers_fairir_solves_only_the_papers_that_stall_exactly():
+    """
+    Purpose: The other papers are added only when they are needed.
+    """
+    solver = solver_with_locked_paper()
+    solver._exact_model = Mock(wraps=solver._exact_model)
+
+    solver.solve()
+
+    papers = [call.args[0] for call in solver._exact_model.call_args_list]
+    assert papers == [{0}, {0, 1}]
+
+
+def test_solvers_fairir_drops_fairness_up_to_3_fractions():
+    """
+    Purpose: Paper 0 has 3 fractional assignments and paper 1 has 4.
+    """
+    solver = fairir(np.full((2, 4), 0.5), [1, 1], maximums=2)
+    solver.change_makespan(0.1)
+    solver.lp_values = lambda: [0.3, 0.25, 0.3, 0.25, 0.4, 0.25, 0, 0.25]
+
+    solver.round_fractional(np.full((4, 2), -1.0))
+
+    assert list(solver.makespan_constraints) == [1]
+
+
+def test_solvers_fairir_exact_step_without_fairness():
+    """
+    Purpose: Without makespan only the total score counts, even when the
+    score of a paper is negative.
+    """
+    solver = fairir([[0.9, 0.1], [0.5, -0.2]], [1, 1])
+
+    assert solve_exactly(solver, [0, 1]) == [[0], [1]]
+
+
+def test_solvers_fairir_skips_papers_over_the_size_limit(monkeypatch):
+    """
+    Purpose: A paper with too many reviewers does not keep out a smaller one.
+    """
+    monkeypatch.setattr("matcher.solvers.fairir.MAX_EXACT_VARIABLES", 4)
+    scores = [[0.5, 0.5, 0, 0], [0.5] * 4, [0.5, 0.5, 0, 0]]
+    solver = fairir(scores, [1, 1, 1], maximums=3)
+
+    assert solver._add_neighbors({0}, np.full((4, 3), -1.0)) == {0, 2}
+
+
+def test_solvers_fairir_no_demand():
+    """
+    Purpose: A match whose papers need no reviewers has no assignments.
+    """
+    assert fairir([[0.9, 0.5]], [0]).solve().tolist() == [[0, 0]]
