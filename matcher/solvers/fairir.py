@@ -21,9 +21,6 @@ MAX_EXACT_VARIABLES = 1_000_000
 # Seconds that Gurobi can spend on each exact model.
 EXACT_TIME_LIMIT = 600
 
-# Score that the exact model gives up to bring a paper 1 closer to the makespan.
-SHORTFALL_PENALTY = 100
-
 # Variables that the LP can have to look for its infeasible constraints, which is slow.
 MAX_IIS_VARIABLES = 1_000_000
 
@@ -46,7 +43,7 @@ def is_feasible(model):
     """Return whether an optimized model has a solution, or raise if Gurobi could not decide."""
     if model.Status in (GRB.OPTIMAL, GRB.SUBOPTIMAL):
         return True
-    # No model is unbounded: every variable has bounds or a penalty.
+    # No model is unbounded: variables have bounds, and a shortfall only lowers the objective.
     if model.Status in (GRB.INFEASIBLE, GRB.INF_OR_UNBD):
         return False
     raise RuntimeError(f"Gurobi stopped with status {model.Status}")
@@ -267,12 +264,12 @@ class FairIR(Basic):
                 ## Don't call it for every consraint iteration
                 ## self.m.update()
 
-        # makespan constraints.
+        # makespan constraints. A paper without demand would make any makespan infeasible.
         self.makespan_constraints = {
             p: self.m.addConstr(
                 quicksum(self._paper_var(i, p) * self.weights[i][p] for i in self.reviewers_by_paper[p]) >= self.makespan,
                 self.ms_constr_name(p))
-            for p in range(self.n_pap)
+            for p in range(self.n_pap) if self.coverages[p] > 0
         }
         self.m.update()
         self._log_and_profile('#info FairIR:Time to add all constraints %s' % (time.time() - start))
@@ -543,6 +540,9 @@ class FairIR(Basic):
         except GurobiError as error:
             self._log_and_profile(f'#info FairIR: The program is infeasible, and its constraints could not be written: {error}')
 
+    def _papers_assigned_to(self, reviewer, integral_assignments):
+        return np.flatnonzero(integral_assignments[reviewer] == 1).tolist()
+
     def _num_vars(self, papers):
         return sum(len(self.reviewers_by_paper[p]) for p in papers)
 
@@ -585,7 +585,7 @@ class FairIR(Basic):
         reviewers = sorted({i for p in papers for i in self.reviewers_by_paper[p]})
         neighbors = {
             p: None for i in reviewers
-            for p in np.flatnonzero(integral_assignments[i] == 1).tolist()
+            for p in self._papers_assigned_to(i, integral_assignments)
         }
         for i in reviewers:
             neighbors.update(dict.fromkeys(self.papers_by_reviewer[i]))
@@ -607,11 +607,9 @@ class FairIR(Basic):
         model = Model()
         model.setParam('OutputFlag', 0)
         model.setParam('TimeLimit', EXACT_TIME_LIMIT)
-        # The penalties make the objective large compared with the scores.
-        model.setParam('MIPGap', 1e-6)
         model.ModelSense = GRB.MAXIMIZE
         exact_vars = {
-            (i, p): model.addVar(vtype=GRB.BINARY, lb=float((i, p) in self.forced), obj=self.weights[i, p])
+            (i, p): model.addVar(vtype=GRB.BINARY, lb=float((i, p) in self.forced))
             for p in papers for i in self.reviewers_by_paper[p]
         }
 
@@ -629,7 +627,7 @@ class FairIR(Basic):
                 del constraints[self.makespan_constraints[p].index]
 
         for i in {i for i, _ in exact_vars}:
-            for p in np.flatnonzero(integral_assignments[i] == 1).tolist():
+            for p in self._papers_assigned_to(i, integral_assignments):
                 if p not in papers:
                     for constraint, coefficient in self._constraints_of(i, p):
                         if constraint.index in constraints:
@@ -638,11 +636,14 @@ class FairIR(Basic):
         for index, constraint in constraints.items():
             model.addLConstr(left_sides[index], constraint.Sense, bounds[index])
 
+        score = quicksum(self.weights[i, p] * var for (i, p), var in exact_vars.items())
+        model.setObjectiveN(score, 0, priority=0)
         if self.makespan > 0:
+            shortfalls = model.addVars(papers)
             for p in papers:
-                score = quicksum(self.weights[i, p] * exact_vars[i, p] for i in self.reviewers_by_paper[p])
-                shortfall = model.addVar(obj=-SHORTFALL_PENALTY)
-                model.addConstr(score + shortfall >= self.makespan)
+                paper_score = quicksum(self.weights[i, p] * exact_vars[i, p] for i in self.reviewers_by_paper[p])
+                model.addConstr(paper_score + shortfalls[p] >= self.makespan)
+            model.setObjectiveN(-shortfalls.sum(), 1, priority=1)
         return model, exact_vars
 
     def _constraints_of(self, reviewer, paper):
