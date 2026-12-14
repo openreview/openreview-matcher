@@ -5,6 +5,7 @@ from gurobipy import GRB
 from matcher.core import SolverException
 import numpy as np
 from matcher.solvers import FairIR
+from matcher.solvers.fairir import is_feasible, snap
 from conftest import assert_arrays
 
 encoder = namedtuple('Encoder', ['aggregate_score_matrix', 'constraint_matrix', 'attribute_constraints'])
@@ -741,14 +742,19 @@ def test_solvers_fairir_no_solution_in_a_large_match(tmp_path, monkeypatch):
     assert not (tmp_path / "model.ilp").exists()
 
 
-@pytest.mark.parametrize("limits", [None, at_most(1, (0, 1))])
-def test_solvers_fairir_paper_without_reviewers(limits, tmp_path, monkeypatch):
+@pytest.mark.parametrize("comparator", [None, "<=", ">=", "=="])
+def test_solvers_fairir_paper_without_reviewers(
+    comparator, tmp_path, monkeypatch
+):
     """
     Purpose: A paper whose reviewers all have a conflict or no score has no
     solution, unless it needs no reviewers.
     """
     monkeypatch.chdir(tmp_path)
     scores = [[0.9, 0.5], [0, 0]]
+    limits = comparator and [
+        {"name": "G", "comparator": comparator, "bound": 1, "members": [0, 1]}
+    ]
 
     assert fairir(scores, [1, 0], limits).solve().tolist() == [[1, 0], [0, 0]]
     with pytest.raises(SolverException, match="could not find a solution"):
@@ -807,10 +813,14 @@ def test_solvers_fairir_keeps_fairness_of_papers_with_many_fractions():
     solver = solver_with_locked_paper()
     solver.change_makespan(0.5)
 
-    fractional_by_paper, _ = solver.round_fractional(np.full((8, 2), -1.0))
+    assignments = np.full((8, 2), -1.0)
+
+    fractional_by_paper, can_progress = solver.round_fractional(assignments)
 
     assert len(fractional_by_paper[0]) > 3
     assert 0 in solver.makespan_constraints
+    assert can_progress
+    assert not solver.round_fractional(assignments)[1]
 
 
 def test_solvers_fairir_logs_papers_that_stall(caplog):
@@ -823,3 +833,108 @@ def test_solvers_fairir_logs_papers_that_stall(caplog):
 
     assert "STALLED on 1 papers" in caplog.text
     assert "{0: [(0, 0.5), (1, 0.5)" in caplog.text
+
+
+def test_solvers_fairir_gurobi_failure_in_exact_step():
+    """
+    Purpose: Other papers are not added after a failure of Gurobi.
+    """
+    solver = solver_with_locked_paper()
+    solver._exact_model = Mock(
+        return_value=(Mock(Status=GRB.NUMERIC, SolCount=0), {})
+    )
+
+    with pytest.raises(RuntimeError, match=f"status {GRB.NUMERIC}"):
+        solver.solve()
+
+
+@pytest.mark.parametrize(
+    "status, feasible",
+    [
+        (GRB.OPTIMAL, True),
+        (GRB.SUBOPTIMAL, True),
+        (GRB.INFEASIBLE, False),
+        (GRB.INF_OR_UNBD, False),
+    ],
+)
+def test_solvers_fairir_is_feasible(status, feasible):
+    assert is_feasible(Mock(Status=status)) is feasible
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [(1 - 1e-7, 1), (1e-7, 0), (0.999, 0.999), (0.001, 0.001), (0.5, 0.5)],
+)
+def test_solvers_fairir_snap(value, expected):
+    assert snap(value) == expected
+
+
+def test_solvers_fairir_continues_after_dropping_fairness(monkeypatch):
+    """
+    Purpose: Papers that are too many to solve exactly can be whole again
+    without fairness.
+    """
+    monkeypatch.setattr("matcher.solvers.fairir.MAX_EXACT_VARIABLES", 0)
+    solver = fairir([[0.9, 0.5], [0.2, 0.8]], [1, 1])
+    round_fractional = solver.round_fractional
+    stalled = [({0: [(0, 0.5), (1, 0.5)]}, False)]
+    solver.round_fractional = lambda *args: (
+        stalled.pop() if stalled else round_fractional(*args)
+    )
+
+    assert solver.solve().tolist() == [[1, 0], [0, 1]]
+    assert solver.makespan == 0
+
+
+def test_solvers_fairir_out_of_rounds(monkeypatch):
+    """
+    Purpose: Papers that are still fractional after the last round are solved
+    exactly.
+    """
+    monkeypatch.setattr("matcher.solvers.fairir.MAX_ROUNDS", 1)
+
+    result = solver_with_locked_paper().solve()
+
+    assert result.sum(axis=1).tolist() == [3, 1]
+
+
+def test_solvers_fairir_adds_at_most_as_many_papers():
+    """
+    Purpose: Papers are added little by little, to keep the model small.
+    """
+    solver = fairir(np.full((4, 2), 0.5), [1] * 4, maximums=4)
+
+    papers = solver._add_neighbors({0}, np.full((2, 4), -1.0))
+
+    assert papers == {0, 1}
+
+
+def test_solvers_fairir_infeasible_makespan_always_decreases():
+    """
+    Purpose: The search can return a makespan that has just been infeasible.
+    """
+    solver = fairir([[0.9] * 3], [2], thresh=1.9)
+    solver.find_ms = lambda: 1.9
+    rounds = count_rounds(solver)
+
+    assert solver.solve().sum() == 2
+    assert rounds.call_count == 2
+
+
+def test_solvers_fairir_paper_with_0_demand_keeps_fairness():
+    """
+    Purpose: A paper that needs no reviewers must not make every makespan
+    infeasible, which would drop the fairness of the others.
+    """
+    solver = fairir([[1, 0.5], [0.5, 0.1], [0.5, 0.5]], [1, 1, 0])
+
+    assert solver.solve().tolist() == [[0, 1], [1, 0], [0, 0]]
+
+
+def test_solvers_fairir_exact_step_puts_fairness_before_score():
+    """
+    Purpose: No score is worth missing a makespan that can be reached.
+    """
+    solver = fairir([[0.5, 0.499], [0.9, 0.5]], [1, 1])
+
+    assert solve_exactly(solver, [0, 1], makespan=0.5) == [[0], [1]]
