@@ -576,3 +576,179 @@ def test_solvers_fairir_configured_makespan_too_high(
             solver.solve()
 
     assert solver.round_fractional.call_count < 5
+
+
+def fairir(scores, demands, limits=None, minimums=None, maximums=1):
+    scores = np.array(scores, dtype=float)
+    num_reviewers = scores.shape[1]
+    return FairIR(
+        minimums or [0] * num_reviewers,
+        [maximums] * num_reviewers,
+        demands,
+        encoder(scores, np.zeros(scores.shape), limits),
+    )
+
+
+def solve_exactly(solver, papers, makespan=0.0):
+    solver.change_makespan(makespan)
+    assignments = np.full((solver.n_rev, solver.n_pap), -1.0)
+    solver.solve_exactly(set(papers), assignments)
+    return [
+        np.flatnonzero(assignments[:, paper] == 1).tolist() for paper in papers
+    ]
+
+
+def test_solvers_fairir_minimum_load_on_a_locked_paper():
+    """
+    Purpose: Reviewers 0 to 2 need a paper each, but papers 0 and 1 can only
+    take two of them. The third one fits in paper 2, which is locked to a
+    reviewer who has no score for the other papers.
+    """
+    solver = fairir(
+        [
+            [0.9, 0.9, 0.9, 0.1, 0.0, 0.0],
+            [0.9, 0.9, 0.9, 0.0, 0.1, 0.0],
+            [0.1, 0.1, 0.1, 0.0, 0.0, 0.9],
+        ],
+        [2, 2, 1],
+        at_most(1, (0, 1), (1, 2), (0, 2)),
+        minimums=[1, 1, 1, 0, 0, 0],
+    )
+
+    result = solver.solve()
+
+    assert result.sum(axis=1).tolist() == [2, 2, 1]
+    assert result.sum(axis=0).tolist() == [1, 1, 1, 1, 1, 0]
+
+
+def test_solvers_fairir_negative_scores():
+    """
+    Purpose: Low bids have negative scores. A paper that needs one to have
+    enough reviewers must not be left without a solution.
+    """
+    solver = fairir(
+        [[0.1, 0.1, 0.1, -0.9]], [2], at_most(1, (0, 1), (1, 2), (0, 2))
+    )
+
+    result = solver.solve()
+
+    assert result[0, :3].sum() == 1
+    assert result[0, 3] == 1
+
+
+def test_solvers_fairir_reassigns_a_chain_of_papers():
+    """
+    Purpose: Paper 0 needs the reviewer of paper 1, who can only be replaced
+    with the reviewer of paper 2.
+    """
+    solver = fairir(
+        [
+            [0.9, 0.9, 0.9, 0.9, 0.9, 0.9, 0.1, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.9, 0.1, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.9, 0.1],
+        ],
+        [3, 1, 1],
+        at_most(1, *TRIANGLES),
+    )
+
+    result = solver.solve()
+
+    assert result[0, 6] == result[1, 7] == result[2, 8] == 1
+
+
+def test_solvers_fairir_exact_step_is_fair_to_each_paper():
+    """
+    Purpose: The exact step gives up some score to reach the makespan, and a
+    paper that cannot reach it does not lower the others.
+    """
+    scores = [[0.9, 0.4, 0.0], [0.5, 0.05, 0.0], [0.0, 0.0, 0.1]]
+
+    solver = fairir(scores, [1, 1, 1])
+
+    assert solve_exactly(solver, [0, 1, 2]) == [[0], [1], [2]]
+    solver = fairir(scores, [1, 1, 1])
+    assert solve_exactly(solver, [0, 1, 2], makespan=0.4) == [[1], [0], [2]]
+
+
+@pytest.mark.parametrize(
+    "limits, minimums, expected",
+    [
+        (None, None, [0, 1]),
+        (None, [0, 0, 1], [0, 2]),
+        ([(">=", [2])], None, [0, 2]),
+        ([("==", [0, 1])], None, [0, 2]),
+        ([("<=", [0, 1])], None, [0, 2]),
+    ],
+)
+def test_solvers_fairir_exact_step_meets_every_limit(
+    limits, minimums, expected
+):
+    """
+    Purpose: The exact step takes the best scores that each kind of limit
+    allows.
+    """
+    limits = limits and [
+        {"name": "G", "comparator": comparator, "bound": 1, "members": members}
+        for comparator, members in limits
+    ]
+    solver = fairir([[0.9, 0.8, 0.1]], [2], limits, minimums)
+
+    assert solve_exactly(solver, [0]) == [expected]
+
+
+def test_solvers_fairir_drops_fairness_of_papers_with_few_fractions():
+    """
+    Purpose: Both papers want reviewer 0 and the makespan splits them.
+    """
+    solver = fairir([[0.9, 0.1], [0.9, 0.1]], [1, 1])
+    solver.change_makespan(0.5)
+
+    fractional_by_paper, can_progress = solver.round_fractional(
+        np.full((2, 2), -1.0)
+    )
+
+    assert sorted(fractional_by_paper) == [0, 1]
+    assert can_progress
+    assert solver.makespan_constraints == {}
+
+
+@pytest.mark.parametrize("max_variables, min_rounds", [(7, 1), (3, 10)])
+def test_solvers_fairir_exact_step_is_too_large(
+    max_variables, min_rounds, monkeypatch
+):
+    """
+    Purpose: The size limit is not reported as a match without solution. When
+    the papers that stall are over it, fairness is lowered as a last resort.
+    """
+    monkeypatch.setattr(
+        "matcher.solvers.fairir.MAX_EXACT_VARIABLES", max_variables
+    )
+    solver = solver_with_locked_paper()
+    solver.round_fractional = Mock(wraps=solver.round_fractional)
+
+    with pytest.raises(RuntimeError, match="too many papers"):
+        solver.solve()
+
+    assert solver.round_fractional.call_count >= min_rounds
+
+
+def test_solvers_fairir_exact_step_runs_out_of_time(monkeypatch):
+    """
+    Purpose: Running out of time is not reported as a match without solution.
+    """
+    monkeypatch.setattr("matcher.solvers.fairir.EXACT_TIME_LIMIT", 0)
+
+    with pytest.raises(RuntimeError, match="ran out of time"):
+        solver_with_locked_paper().solve()
+
+
+def test_solvers_fairir_no_solution_without_diagnostics(tmp_path, monkeypatch):
+    """
+    Purpose: The error is the same when model.ilp cannot be written.
+    """
+    (tmp_path / "model.ilp").mkdir()
+    monkeypatch.chdir(tmp_path)
+    solver = fairir([[0.9] * 3], [2], at_most(1, (0, 1, 2)))
+
+    with pytest.raises(SolverException, match="could not find a solution"):
+        solver.solve()

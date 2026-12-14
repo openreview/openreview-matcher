@@ -18,8 +18,14 @@ INTEGRALITY_TOLERANCE = 1e-6
 # Variables that the exact model can have, to keep its memory near 1 GB.
 MAX_EXACT_VARIABLES = 1_000_000
 
-# Shares of the makespan that the exact model tries to give every paper.
-MAKESPAN_SHARES = (1, 0.9, 0.8, 0.7, 0.6, 0.5, 0)
+# Seconds that Gurobi can spend on each exact model.
+EXACT_TIME_LIMIT = 600
+
+# Score that the exact model gives up to bring a paper 1 closer to the makespan.
+SHORTFALL_PENALTY = 100
+
+MAX_ROUNDS = 50
+MAKESPAN_BACKOFF = 0.1
 
 NO_SOLUTION_MESSAGE = (
     "Solver could not find a solution. Try (1) increasing max papers "
@@ -522,16 +528,14 @@ class FairIR(Basic):
         integral_assignments = np.full((self.n_rev, self.n_pap), -1, dtype=np.float16)
         demand = sum(self.coverages)
         fractional_by_paper = {}
-        for count in range(50):
+        for count in range(MAX_ROUNDS):
             result = self.round_fractional(integral_assignments, count)
             if result is None:
                 if self.makespan <= 0:
-                    self.m.computeIIS()
-                    self.m.write("model.ilp")
-                    self._log_and_profile('#info FairIR: The program is infeasible - check the model.ilp file for the problematic constraints.')
+                    self._write_infeasible_constraints()
                     raise SolverException(NO_SOLUTION_MESSAGE)
                 infeasible_makespan = self.makespan
-                self.change_makespan(min(self.find_ms(), 0.9 * infeasible_makespan))
+                self.change_makespan(min(self.find_ms(), (1 - MAKESPAN_BACKOFF) * infeasible_makespan))
                 self._log_and_profile(f"#info INFEASIBLE RELAXING FAIRNESS {infeasible_makespan} -> {self.makespan} on {len(self.makespan_constraints)} Papers")
                 continue
 
@@ -541,61 +545,92 @@ class FairIR(Basic):
             if not fractional_by_paper:
                 return integral_assignments
             if not can_progress:
-                break
+                if self._num_vars(fractional_by_paper) <= MAX_EXACT_VARIABLES or not self.makespan_constraints:
+                    break
+                ms = (1 - MAKESPAN_BACKOFF) * self.makespan
+                self._log_and_profile(f"#info PROGRESS STALLED RELAXING FAIRNESS {self.makespan} -> {ms} on {len(self.makespan_constraints)} Papers")
+                self.change_makespan(ms)
 
-        if not fractional_by_paper:
-            raise SolverException(NO_SOLUTION_MESSAGE)
-        self._log_and_profile(f"#info PROGRESS STALLED on {len(fractional_by_paper)} papers, (reviewer, value) by paper: {dict(list(fractional_by_paper.items())[:100])}")
+        self._log_and_profile(f"#info PROGRESS STALLED on {len(fractional_by_paper)} papers, (reviewer, value) by paper for the first 100: {dict(list(fractional_by_paper.items())[:100])}")
         self.solve_exactly(set(fractional_by_paper), integral_assignments)
         return integral_assignments
+
+    def _write_infeasible_constraints(self):
+        if self.m.NumVars > MAX_EXACT_VARIABLES:
+            return
+        try:
+            self.m.computeIIS()
+            self.m.write("model.ilp")
+            self._log_and_profile('#info FairIR: The program is infeasible - check the model.ilp file for the problematic constraints.')
+        except GurobiError as error:
+            self._log_and_profile(f'#info FairIR: The program is infeasible, and its constraints could not be written: {error}')
+
+    def _num_vars(self, papers):
+        return sum(len(self.reviewers_by_paper[p]) for p in papers)
 
     def solve_exactly(self, papers, integral_assignments):
         """Solve some papers as an integer program, keeping the others locked.
 
         Overlapping attribute constraints can make a fractional solution
         optimal however much fairness is relaxed. If the papers have no
-        integral solution, the papers that hold their reviewers are added.
+        integral solution, papers that share reviewers with them are added.
 
         Args:
             papers - set of papers to solve.
             integral_assignments - np.array of revs x paps, updated with the
                 solution.
         """
-        while True:
-            num_vars = sum(len(self.reviewers_by_paper[p]) for p in papers)
+        while papers:
+            num_vars = self._num_vars(papers)
+            self._log_and_profile(f'#info FairIR:SOLVE_EXACTLY papers={len(papers)} variables={num_vars} makespan={self.makespan}')
             if num_vars > MAX_EXACT_VARIABLES:
-                self._log_and_profile(f'#info FairIR:SOLVE_EXACTLY {num_vars} variables are too many')
-                raise SolverException(NO_SOLUTION_MESSAGE)
-            model, exact_vars, makespan_rows = self._exact_model(papers, integral_assignments)
-            for share in MAKESPAN_SHARES if self.makespan > 0 else (0,):
-                makespan = self.makespan * share
-                self._log_and_profile(f'#info FairIR:SOLVE_EXACTLY papers={len(papers)} variables={num_vars} makespan={makespan}')
-                for row in makespan_rows:
-                    row.RHS = makespan
-                model.optimize()
-                if model.SolCount > 0:
-                    for (i, p), var in exact_vars.items():
-                        integral_assignments[i][p] = round(var.X)
-                    return
-            del model, exact_vars, makespan_rows
-            blocking = self._papers_sharing_reviewers(papers, integral_assignments)
-            if not blocking:
-                raise SolverException(NO_SOLUTION_MESSAGE)
-            papers = papers.union(blocking[:len(papers)])
+                raise RuntimeError("Solver stalled on too many papers to solve them exactly")
+            model, exact_vars = self._exact_model(papers, integral_assignments)
+            model.optimize()
+            self._log_and_profile(f'#info RETURN FairIR:SOLVE_EXACTLY status={model.Status} solutions={model.SolCount}')
+            if model.SolCount > 0:
+                for (i, p), var in exact_vars.items():
+                    integral_assignments[i][p] = round(var.X)
+                return
+            if model.Status == GRB.TIME_LIMIT:
+                raise RuntimeError("Solver ran out of time solving the papers that stalled")
+            del model, exact_vars
+            papers = self._add_neighbors(papers, integral_assignments)
+        raise SolverException(NO_SOLUTION_MESSAGE)
 
-    def _papers_sharing_reviewers(self, papers, integral_assignments):
-        """Return the other papers assigned to reviewers that could take one of the papers."""
-        reviewers = {i for p in papers for i in self.reviewers_by_paper[p]}
-        assigned = {
-            p for i in reviewers
+    def _add_neighbors(self, papers, integral_assignments):
+        """Return up to twice as many papers, or an empty set if no other paper shares their reviewers.
+
+        The papers assigned to the reviewers go first: they can free a
+        reviewer. The others can only take one who needs a minimum load.
+        """
+        reviewers = sorted({i for p in papers for i in self.reviewers_by_paper[p]})
+        neighbors = {
+            p: None for i in reviewers
             for p in np.flatnonzero(integral_assignments[i] == 1).tolist()
         }
-        return sorted(assigned - papers)
+        for i in reviewers:
+            neighbors.update(dict.fromkeys(self.papers_by_reviewer[i]))
+        neighbors = [p for p in neighbors if p not in papers]
+        if not neighbors:
+            return set()
+
+        num_vars = self._num_vars(papers)
+        added = set()
+        for p in neighbors:
+            num_vars += len(self.reviewers_by_paper[p])
+            if len(added) == len(papers) or (added and num_vars > MAX_EXACT_VARIABLES):
+                break
+            added.add(p)
+        return papers | added
 
     def _exact_model(self, papers, integral_assignments):
-        """Return an integer model of the papers, its variables by (reviewer, paper) and its makespan constraints."""
+        """Return an integer model of the papers and its variables by (reviewer, paper)."""
         model = Model()
         model.setParam('OutputFlag', 0)
+        model.setParam('TimeLimit', EXACT_TIME_LIMIT)
+        # The penalties make the objective large compared with the scores.
+        model.setParam('MIPGap', 1e-6)
         model.ModelSense = GRB.MAXIMIZE
         exact_vars = {
             (i, p): model.addVar(vtype=GRB.BINARY, lb=float((i, p) in self.forced), obj=self.weights[i, p])
@@ -625,16 +660,12 @@ class FairIR(Basic):
         for index, constraint in constraints.items():
             model.addLConstr(left_sides[index], constraint.Sense, bounds[index])
 
-        makespan_rows = [
-            model.addConstr(
-                quicksum(
-                    self.weights[i, p] * exact_vars[i, p]
-                    for i in self.reviewers_by_paper[p]
-                ) >= 0
-            )
-            for p in papers
-        ]
-        return model, exact_vars, makespan_rows
+        if self.makespan > 0:
+            for p in papers:
+                score = quicksum(self.weights[i, p] * exact_vars[i, p] for i in self.reviewers_by_paper[p])
+                shortfall = model.addVar(obj=-SHORTFALL_PENALTY)
+                model.addConstr(score + shortfall >= self.makespan)
+        return model, exact_vars
 
     def _constraints_of(self, reviewer, paper):
         """Return the constraints of the LP that a pair is in, with its coefficients."""
