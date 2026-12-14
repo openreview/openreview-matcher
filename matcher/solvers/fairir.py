@@ -215,8 +215,7 @@ class FairIR(Basic):
         # coverage constraints.
         for p, cov in enumerate(self.coverages):
             reviewers = self.reviewers_by_paper[p]
-            self.m.addConstr(quicksum([self.lp_vars[self.r_to_lp_idx[i]][self._paper_number_to_lp_idx(i, p)]
-                                  for i in reviewers]) == cov,
+            self.m.addConstr(quicksum(self._paper_var(i, p) for i in reviewers) == cov,
                              self.cov_constr_name(p))
 
         self._log_and_profile('#info FairIR:Time to set loads and coverage %s' % (time.time() - start))
@@ -246,18 +245,15 @@ class FairIR(Basic):
 
                     if comparator == '==':
                         adj_bound = bound if remaining_demand >= bound else remaining_demand
-                        self.m.addConstr(quicksum([self.lp_vars[self.r_to_lp_idx[i]][self._paper_number_to_lp_idx(i, p)]
-                                    for i in overlap]) == adj_bound,
+                        self.m.addConstr(quicksum(self._paper_var(i, p) for i in overlap) == adj_bound,
                                     self.attr_constr_name(name, p))
                     elif comparator == '>=':
                         adj_bound = bound if remaining_demand >= bound else remaining_demand
-                        self.m.addConstr(quicksum([self.lp_vars[self.r_to_lp_idx[i]][self._paper_number_to_lp_idx(i, p)]
-                                    for i in overlap]) >= adj_bound,
+                        self.m.addConstr(quicksum(self._paper_var(i, p) for i in overlap) >= adj_bound,
                                     self.attr_constr_name(name, p))
                     elif comparator == '<=':
                         adj_bound = bound if num_forced <= bound else min(bound + num_forced, self.coverages[p])
-                        self.m.addConstr(quicksum([self.lp_vars[self.r_to_lp_idx[i]][self._paper_number_to_lp_idx(i, p)]
-                                    for i in overlap]) <= adj_bound,
+                        self.m.addConstr(quicksum(self._paper_var(i, p) for i in overlap) <= adj_bound,
                                     self.attr_constr_name(name, p))
                 # self._log_and_profile(f"Time to add {len(members)} {name} constraints: {time.time() - constraint_start}")
 
@@ -513,7 +509,7 @@ class FairIR(Basic):
 
             fractional_by_paper, can_progress = result
             num_assigned = np.count_nonzero(integral_assignments == 1)
-            self._log_and_profile(f"#info PROGRESS {num_assigned}/{demand}={num_assigned/demand:.2f}")
+            self._log_and_profile(f"#info PROGRESS {num_assigned}/{demand}")
             if not fractional_by_paper:
                 return integral_assignments
             if not can_progress:
@@ -596,11 +592,12 @@ class FairIR(Basic):
         num_vars = self._num_vars(papers)
         added = set()
         for p in neighbors:
-            num_vars += len(self.reviewers_by_paper[p])
-            if len(added) == len(papers) or (added and num_vars > MAX_EXACT_VARIABLES):
+            if len(added) == len(papers):
                 break
-            added.add(p)
-        return papers | added
+            if num_vars + len(self.reviewers_by_paper[p]) <= MAX_EXACT_VARIABLES:
+                num_vars += len(self.reviewers_by_paper[p])
+                added.add(p)
+        return papers | (added or {neighbors[0]})
 
     def _exact_model(self, papers, integral_assignments):
         """Return an integer model of the papers and its variables by (reviewer, paper)."""
