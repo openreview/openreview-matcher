@@ -1,4 +1,5 @@
 from collections import namedtuple
+from unittest.mock import Mock
 import pytest
 from matcher.core import SolverException
 import numpy as np
@@ -345,18 +346,6 @@ def at_most(bound, *groups):
     ]
 
 
-def count_rounds(solver):
-    rounds = []
-    round_fractional = solver.round_fractional
-
-    def counted(*args, **kwargs):
-        rounds.append(1)
-        return round_fractional(*args, **kwargs)
-
-    solver.round_fractional = counted
-    return rounds
-
-
 # Two triangles of reviewers where each pair shares a limit of one. Their best
 # fractional assignment is half of every reviewer, three in total, but at most
 # one reviewer of each triangle can be assigned.
@@ -379,7 +368,7 @@ def test_solvers_fairir_overlapping_attribute_constraints():
             at_most(1, (0, 1), (1, 2), (0, 2)),
         ),
     )
-    rounds = count_rounds(solver)
+    solver.round_fractional = Mock(wraps=solver.round_fractional)
 
     result = solver.solve()
 
@@ -387,7 +376,7 @@ def test_solvers_fairir_overlapping_attribute_constraints():
     assert result[0, :3].sum() == 1
     assert result[0, 3] == 1
     assert solver.solved
-    assert len(rounds) < 5
+    assert solver.round_fractional.call_count < 5
 
 
 @pytest.mark.parametrize("seed", [0, 1, 56, 160])
@@ -401,7 +390,9 @@ def test_solvers_fairir_students_and_countries(seed):
     country = random.choice(4, num_reviewers, p=[0.4, 0.3, 0.2, 0.1])
     student = random.random(num_reviewers) < 0.6
     shape = (num_papers, num_reviewers)
-    scores = random.random(shape) * 0.6 + 0.25 * student + 0.15 * (country == 0)
+    scores = (
+        random.random(shape) * 0.6 + 0.25 * student + 0.15 * (country == 0)
+    )
     scores = np.round(scores, 3)
     scores[random.random(shape) < 0.35] = 0
     scores += 0.1 * (random.random(shape) < 0.1) * (scores > 0)
@@ -480,12 +471,12 @@ def test_solvers_fairir_only_fractional_solution():
         [3],
         encoder(scores, np.zeros(scores.shape), at_most(1, *TRIANGLES)),
     )
-    rounds = count_rounds(solver)
+    solver.round_fractional = Mock(wraps=solver.round_fractional)
 
     with pytest.raises(SolverException, match="could not find a solution"):
         solver.solve()
 
-    assert len(rounds) < 5
+    assert solver.round_fractional.call_count < 5
 
 
 def test_solvers_fairir_no_solution(tmp_path, monkeypatch):
@@ -500,12 +491,12 @@ def test_solvers_fairir_no_solution(tmp_path, monkeypatch):
         [2],
         encoder(scores, np.zeros(scores.shape), at_most(1, (0, 1, 2))),
     )
-    rounds = count_rounds(solver)
+    solver.round_fractional = Mock(wraps=solver.round_fractional)
 
     with pytest.raises(SolverException, match="could not find a solution"):
         solver.solve()
 
-    assert len(rounds) == 1
+    assert solver.round_fractional.call_count == 1
 
 
 def test_solvers_fairir_ignores_rounding_noise():
@@ -519,19 +510,17 @@ def test_solvers_fairir_ignores_rounding_noise():
         [1, 1],
         encoder(scores, np.zeros(scores.shape), None),
     )
-    sol_as_dict = solver.sol_as_dict
-    solver.sol_as_dict = lambda: {
-        name: abs(value - 1e-7) for name, value in sol_as_dict().items()
-    }
-    rounds = count_rounds(solver)
+    lp_values = solver.lp_values
+    solver.lp_values = lambda: [abs(value - 1e-7) for value in lp_values()]
+    solver.round_fractional = Mock(wraps=solver.round_fractional)
 
     result = solver.solve()
 
     assert result.tolist() == [[1, 0, 0], [0, 1, 0]]
-    assert len(rounds) == 1
+    assert solver.round_fractional.call_count == 1
 
 
-def test_solvers_fairir_change_makespan_keeps_only_the_given_papers():
+def test_solvers_fairir_dropped_fairness_stays_dropped():
     """
     Purpose: A paper whose fairness constraint was dropped must not get it
     back when the makespan changes.
@@ -544,14 +533,46 @@ def test_solvers_fairir_change_makespan_keeps_only_the_given_papers():
         encoder(scores, np.zeros(scores.shape), None),
     )
 
-    def papers_with_fairness():
-        solver.m.update()
-        names = [constraint.ConstrName for constraint in solver.m.getConstrs()]
-        return [name for name in names if name.startswith("ms")]
+    def fairness():
+        return {
+            constraint.ConstrName: constraint.RHS
+            for constraint in solver.m.getConstrs()
+            if constraint.ConstrName.startswith("ms")
+        }
 
     solver.change_makespan(0.2)
-    assert papers_with_fairness() == ["ms0", "ms1"]
-    solver.change_makespan(0.1, papers=[1])
-    assert papers_with_fairness() == ["ms1"]
-    solver.change_makespan(0.1, papers=[])
-    assert papers_with_fairness() == []
+    assert fairness() == {"ms0": 0.2, "ms1": 0.2}
+    solver.m.remove(solver.makespan_constraints.pop(0))
+    solver.change_makespan(0.1)
+    assert fairness() == {"ms1": 0.1}
+    solver.change_makespan(0.0)
+    assert fairness() == {}
+
+
+@pytest.mark.parametrize("bound, solvable", [(2, True), (1, False)])
+def test_solvers_fairir_configured_makespan_too_high(
+    bound, solvable, tmp_path, monkeypatch
+):
+    """
+    Purpose: A makespan that no assignment can reach is lowered, and a match
+    without solution still stops early.
+    """
+    monkeypatch.chdir(tmp_path)
+    scores = np.full((1, 3), 0.9)
+    solver = FairIR(
+        [0] * 3,
+        [1] * 3,
+        [2],
+        encoder(scores, np.zeros(scores.shape), at_most(bound, (0, 1, 2))),
+        thresh=100,
+    )
+    solver.round_fractional = Mock(wraps=solver.round_fractional)
+
+    if solvable:
+        assert solver.solve().sum() == 2
+        assert solver.makespan > 1.7
+    else:
+        with pytest.raises(SolverException, match="could not find a solution"):
+            solver.solve()
+
+    assert solver.round_fractional.call_count < 5

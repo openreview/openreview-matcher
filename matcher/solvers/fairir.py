@@ -81,11 +81,9 @@ class FairIR(Basic):
         zero_weights = not np.any(weights)
 
         if not zero_weights:
-            weights_list = sparse_weights.data
             reviewer_idxs = sparse_weights.row
             paper_idxs = sparse_weights.col
         else:
-            weights_list = [0] * np.size(weights)
             reviewer_idxs, paper_idxs = [], []
             for t in list(product(range(np.size(weights, axis=0)), range(np.size(weights, axis=1)))):
                 reviewer_idxs.append(t[0])
@@ -93,11 +91,7 @@ class FairIR(Basic):
 
         self.papers_by_reviewer = {r: [] for r in reviewer_idxs}
         self.reviewers_by_paper = {p: [] for p in paper_idxs}
-        self.weights_by_rp = {}
         self.rp_to_lp_idx = {r: {} for r in reviewer_idxs}
-        for w, r, p in zip(weights_list, reviewer_idxs, paper_idxs):
-            self.weights_by_rp[(r, p)] = w
-            
         for r, p in zip(reviewer_idxs, paper_idxs):
             self.papers_by_reviewer[r].append(p)
             self.reviewers_by_paper[p].append(r)
@@ -256,21 +250,19 @@ class FairIR(Basic):
                 ## self.m.update()
 
         # makespan constraints.
-        self.makespan_constraints = {}
-        self._add_makespan_constraints(range(self.n_pap))
+        self.makespan_constraints = {
+            p: self.m.addConstr(
+                quicksum(self._paper_var(i, p) * self.weights[i][p] for i in self.reviewers_by_paper[p]) >= self.makespan,
+                self.ms_constr_name(p))
+            for p in range(self.n_pap)
+        }
+        self.m.update()
         self._log_and_profile('#info FairIR:Time to add all constraints %s' % (time.time() - start))
 
         self.forced = set(forced_list)
 
     def _paper_var(self, reviewer, paper):
         return self.lp_vars[self.r_to_lp_idx[reviewer]][self._paper_number_to_lp_idx(reviewer, paper)]
-
-    def _add_makespan_constraints(self, papers):
-        for p in papers:
-            self.makespan_constraints[p] = self.m.addConstr(
-                sum([self._paper_var(i, p) * self.weights[i][p] for i in self.reviewers_by_paper[p]]) >= self.makespan,
-                self.ms_constr_name(p))
-        self.m.update()
 
     def _paper_number_to_lp_idx(self, rev_num, paper_num):
         papers = self.papers_by_reviewer[rev_num]
@@ -328,20 +320,22 @@ class FairIR(Basic):
         """Name of coverage constraint for paper p."""
         return '%s%s' % (self.cov_name, p)
 
-    def change_makespan(self, new_makespan, papers=None):
-        """Change the current makespan to a new_makespan value.
+    def change_makespan(self, new_makespan):
+        """Change the makespan of the papers that still have a makespan constraint.
 
         Args:
-            new_makespan - the new makespan constraint.
-            papers - the papers that get the constraint, all of them by default.
+            new_makespan - the new makespan. 0 drops all the constraints.
         """
         self._log_and_profile('#info FairIR:CHANGE_MAKESPAN call')
-        for constraint in self.makespan_constraints.values():
-            self.m.remove(constraint)
-        self.makespan_constraints = {}
         self.makespan = new_makespan
         if new_makespan != 0.0:
-            self._add_makespan_constraints(range(self.n_pap) if papers is None else papers)
+            for constraint in self.makespan_constraints.values():
+                constraint.RHS = new_makespan
+        else:
+            for constraint in self.makespan_constraints.values():
+                self.m.remove(constraint)
+            self.makespan_constraints = {}
+        self.m.update()
         self._log_and_profile('#info RETURN FairIR:CHANGE_MAKESPAN call')
 
     def fix_assignment(self, i, j, val):
@@ -454,36 +448,16 @@ class FairIR(Basic):
             ms = self.makespan
         self.change_makespan(ms)
         integral_assignments = self.round_fraction_iteration()
-        self.solution = (integral_assignments == 1).astype(float)
+        self.solution = np.empty(integral_assignments.shape)
+        np.equal(integral_assignments, 1, out=self.solution)
         self.solved = True
 
         self._log_and_profile('#info RETURN FairIR:SOLVE call')
         return self.solution.transpose()
 
-    def sol_as_dict(self):
-        self._log_and_profile('#info FairIR:SOL_AS_DICT call')
-        """Return the solution to the optimization as a dictionary.
-
-        If the matching has not be solved optimally or suboptimally, then raise
-        an exception.
-
-        Args:
-            None.
-
-        Returns:
-            A dictionary from var_name to value (either 0 or 1)
-        """
-        if self.m.status == GRB.OPTIMAL or self.m.status == GRB.SUBOPTIMAL:
-            self.solved = True
-            _sol = {}
-            for v in self.m.getVars():
-                _sol[v.varName] = v.x
-            return _sol
-        else:
-            raise Exception(
-                'You must have solved the model optimally or suboptimally '
-                'before calling this function.\nSTATUS %s\tMAKESPAN %f' % (
-                    self.m.status, self.makespan))
+    def lp_values(self):
+        """Return the value of every LP variable, in the order of lp_vars."""
+        return self.m.getAttr('X')
 
     def round_fractional(self, integral_assignments, count=0):
         """Solve the relaxed LP and lock the variables that are integral.
@@ -507,25 +481,22 @@ class FairIR(Basic):
         self._log_and_profile('#info FairIR:Time to solve %s' % (time.time() - start))
 
         if self.m.status != GRB.OPTIMAL and self.m.status != GRB.SUBOPTIMAL:
-            # TODO: Dump more information
-            self.m.computeIIS()
-            self.m.write("model.ilp")
-            self._log_and_profile('#info FairIR: The program is infeasible - check the model.ilp file for the problematic constraints.')
             return None
 
-        sol = self.sol_as_dict()
+        values = iter(self.lp_values())
         fractional_by_paper = {}
         fixed = 0
 
         for rev_idx, i in enumerate(self.papers_by_reviewer.keys()):
             for paper_idx, j in enumerate(self.papers_by_reviewer[i]):
-                value = snap(sol[self.var_name(i, j)])
+                value = snap(next(values))
                 if value != 0 and value != 1:
                     fractional_by_paper.setdefault(j, []).append((i, value))
+                    integral_assignments[i][j] = value
                 elif integral_assignments[i][j] != value:
                     self.fix_assignment(rev_idx, paper_idx, value)
+                    integral_assignments[i][j] = value
                     fixed += 1
-                integral_assignments[i][j] = value
 
         frac = sum(len(values) for values in fractional_by_paper.values())
         self._log_and_profile(f'#info FairIR:ROUND_FRACTIONAL END O(RP) loop\nfixed={fixed}, frac={frac}')
@@ -548,18 +519,20 @@ class FairIR(Basic):
         Returns:
             np.array of revs x paps where 1 is an assignment.
         """
-        integral_assignments = np.ones((self.n_rev, self.n_pap), dtype=np.float16) * -1
+        integral_assignments = np.full((self.n_rev, self.n_pap), -1, dtype=np.float16)
         demand = sum(self.coverages)
         fractional_by_paper = {}
         for count in range(50):
             result = self.round_fractional(integral_assignments, count)
             if result is None:
                 if self.makespan <= 0:
+                    self.m.computeIIS()
+                    self.m.write("model.ilp")
+                    self._log_and_profile('#info FairIR: The program is infeasible - check the model.ilp file for the problematic constraints.')
                     raise SolverException(NO_SOLUTION_MESSAGE)
-                BACKOFF = 0.1
-                ms = self.makespan * (1 - BACKOFF)
-                self._log_and_profile(f"#info INFEASIBLE RELAXING FAIRNESS {self.makespan} -> {ms} on {len(self.makespan_constraints)} Papers")
-                self.change_makespan(ms, papers=list(self.makespan_constraints))
+                infeasible_makespan = self.makespan
+                self.change_makespan(min(self.find_ms(), 0.9 * infeasible_makespan))
+                self._log_and_profile(f"#info INFEASIBLE RELAXING FAIRNESS {infeasible_makespan} -> {self.makespan} on {len(self.makespan_constraints)} Papers")
                 continue
 
             fractional_by_paper, can_progress = result
@@ -593,7 +566,7 @@ class FairIR(Basic):
             if num_vars > MAX_EXACT_VARIABLES:
                 self._log_and_profile(f'#info FairIR:SOLVE_EXACTLY {num_vars} variables are too many')
                 raise SolverException(NO_SOLUTION_MESSAGE)
-            model, exact_vars, makespan_rows = self._exact_model(papers)
+            model, exact_vars, makespan_rows = self._exact_model(papers, integral_assignments)
             for share in MAKESPAN_SHARES if self.makespan > 0 else (0,):
                 makespan = self.makespan * share
                 self._log_and_profile(f'#info FairIR:SOLVE_EXACTLY papers={len(papers)} variables={num_vars} makespan={makespan}')
@@ -604,6 +577,7 @@ class FairIR(Basic):
                     for (i, p), var in exact_vars.items():
                         integral_assignments[i][p] = round(var.X)
                     return
+            del model, exact_vars, makespan_rows
             blocking = self._papers_sharing_reviewers(papers, integral_assignments)
             if not blocking:
                 raise SolverException(NO_SOLUTION_MESSAGE)
@@ -618,7 +592,7 @@ class FairIR(Basic):
         }
         return sorted(assigned - papers)
 
-    def _exact_model(self, papers):
+    def _exact_model(self, papers, integral_assignments):
         """Return an integer model of the papers, its variables by (reviewer, paper) and its makespan constraints."""
         model = Model()
         model.setParam('OutputFlag', 0)
@@ -627,31 +601,29 @@ class FairIR(Basic):
             (i, p): model.addVar(vtype=GRB.BINARY, lb=float((i, p) in self.forced), obj=self.weights[i, p])
             for p in papers for i in self.reviewers_by_paper[p]
         }
-        exact_var_by_index = {
-            self._paper_var(i, p).index: var for (i, p), var in exact_vars.items()
-        }
 
-        constraints = {}
-        for i, p in exact_vars:
-            column = self.m.getCol(self._paper_var(i, p))
-            for k in range(column.size()):
-                constraint = column.getConstr(k)
-                constraints[constraint.index] = constraint
+        constraints, left_sides, bounds = {}, {}, {}
+        for (i, p), var in exact_vars.items():
+            for constraint, coefficient in self._constraints_of(i, p):
+                index = constraint.index
+                if index not in constraints:
+                    constraints[index] = constraint
+                    left_sides[index] = LinExpr()
+                    bounds[index] = constraint.RHS
+                left_sides[index].addTerms(coefficient, var)
         for p in papers:
             if p in self.makespan_constraints:
                 del constraints[self.makespan_constraints[p].index]
 
-        for constraint in constraints.values():
-            row = self.m.getRow(constraint)
-            free = LinExpr()
-            locked = 0.0
-            for k in range(row.size()):
-                var, coefficient = row.getVar(k), row.getCoeff(k)
-                if var.index in exact_var_by_index:
-                    free.addTerms(coefficient, exact_var_by_index[var.index])
-                else:
-                    locked += coefficient * var.LB
-            model.addLConstr(free, constraint.Sense, constraint.RHS - locked)
+        for i in {i for i, _ in exact_vars}:
+            for p in np.flatnonzero(integral_assignments[i] == 1).tolist():
+                if p not in papers:
+                    for constraint, coefficient in self._constraints_of(i, p):
+                        if constraint.index in constraints:
+                            bounds[constraint.index] -= coefficient
+
+        for index, constraint in constraints.items():
+            model.addLConstr(left_sides[index], constraint.Sense, bounds[index])
 
         makespan_rows = [
             model.addConstr(
@@ -663,3 +635,8 @@ class FairIR(Basic):
             for p in papers
         ]
         return model, exact_vars, makespan_rows
+
+    def _constraints_of(self, reviewer, paper):
+        """Return the constraints of the LP that a pair is in, with its coefficients."""
+        column = self.m.getCol(self._paper_var(reviewer, paper))
+        return [(column.getConstr(k), column.getCoeff(k)) for k in range(column.size())]
