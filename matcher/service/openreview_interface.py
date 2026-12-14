@@ -25,20 +25,21 @@ class ScoreMatrices(Mapping):
     a large venue take several GiB each.
     """
 
-    def __init__(self, score_types, load):
-        self._score_types = score_types
+    def __init__(self, scores_specification, load):
+        self._specification = scores_specification
         self._load = load
 
     def __getitem__(self, score_type):
-        if score_type not in self._score_types:
-            raise KeyError(score_type)
-        return self._load(score_type)
+        return self._load(score_type, self._specification[score_type])
+
+    def __contains__(self, score_type):
+        return score_type in self._specification
 
     def __iter__(self):
-        return iter(self._score_types)
+        return iter(self._specification)
 
     def __len__(self):
-        return len(self._score_types)
+        return len(self._specification)
 
 
 class BaseConfigNoteInterface:
@@ -322,8 +323,7 @@ class BaseConfigNoteInterface:
             self._load_score_matrix,
         )
 
-    def _load_score_matrix(self, invitation_id):
-        spec = self.config_note.content["scores_specification"][invitation_id]
+    def _load_score_matrix(self, invitation_id, spec):
         translate_map = spec.get("translate_map")
         return self._load_edge_matrix(
             invitation_id,
@@ -505,8 +505,8 @@ class BaseConfigNoteInterface:
 
     def _edge_to_score(self, edge, translate_map=None):
         """
-        Given an edge, and a mapping defined by `translate_map`,
-        return a numeric score, given an Edge.
+        Return the numeric score of an edge, translating its label with
+        `translate_map` when there is one.
         """
 
         score = edge.get("weight")

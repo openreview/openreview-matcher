@@ -11,6 +11,8 @@ import logging
 import numpy as np
 
 CONSTRAINT_DTYPE = np.int8
+MIN_CONSTRAINT = int(np.iinfo(CONSTRAINT_DTYPE).min)
+MAX_CONSTRAINT = int(np.iinfo(CONSTRAINT_DTYPE).max)
 
 
 def _score_to_cost(score, scaling_factor=100):
@@ -31,14 +33,13 @@ class EncoderError(Exception):
 def encode_constraint(value):
     """Convert a constraint to an integer that fits the constraint matrix."""
     constraint = float(value)
-    limits = np.iinfo(CONSTRAINT_DTYPE)
     if (
         not constraint.is_integer()
-        or not limits.min <= constraint <= limits.max
+        or not MIN_CONSTRAINT <= constraint <= MAX_CONSTRAINT
     ):
         raise EncoderError(
             "Constraint {} must be a whole number between {} and {}".format(
-                value, limits.min, limits.max
+                value, MIN_CONSTRAINT, MAX_CONSTRAINT
             )
         )
     return int(constraint)
@@ -66,6 +67,7 @@ class Encoder:
          OR a dict with an optional "default" score and a list of "edges",
          which are triples formatted as follows:
          (<str paper_ID>, <str reviewer_ID>, <float score>)
+         Matrix rows and columns follow the order of `papers` and `reviewers`.
          Each value is read once and released before the next one is read,
          so a mapping that loads its matrices on access keeps one in memory.
 
@@ -176,29 +178,31 @@ class Encoder:
         `normalization_types` contribute their weighted average over the types
         with a non-zero score instead.
         """
+        normalized_types = [
+            score_type
+            for score_type in scores_by_type
+            if score_type in normalization_types
+        ]
         total = np.zeros(self.matrix_shape)
-        normalized_total = None
-        normalized_weights = None
 
         for score_type in scores_by_type:
-            if score_type not in normalization_types:
+            if score_type not in normalized_types:
                 self._add_weighted(
                     total,
                     scores_by_type[score_type],
                     weight_by_type[score_type],
                 )
-                continue
-            if normalized_total is None:
-                normalized_total = np.zeros(self.matrix_shape)
-                normalized_weights = np.zeros(self.matrix_shape)
-            self._add_weighted(
-                normalized_total,
-                scores_by_type[score_type],
-                weight_by_type[score_type],
-                normalized_weights,
-            )
 
-        if normalized_total is not None:
+        if normalized_types:
+            normalized_total = np.zeros(self.matrix_shape)
+            normalized_weights = np.zeros(self.matrix_shape)
+            for score_type in normalized_types:
+                self._add_weighted(
+                    normalized_total,
+                    scores_by_type[score_type],
+                    weight_by_type[score_type],
+                    normalized_weights,
+                )
             for row, row_total, row_weights in zip(
                 total, normalized_total, normalized_weights
             ):

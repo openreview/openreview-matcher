@@ -8,12 +8,16 @@ GIB = 2**30
 MAXRSS_UNIT = 1 if sys.platform == "darwin" else 1024
 
 
+def peak_memory():
+    """Returns the most memory this process has used, in bytes."""
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * MAXRSS_UNIT
+
+
 def log_memory(logger, stage):
     """Logs the current and peak memory of this process, which runs one job."""
     current = psutil.Process().memory_info().rss
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * MAXRSS_UNIT
     logger.info(
         "Memory after {}: {:.2f} GiB, peak {:.2f} GiB".format(
-            stage, current / GIB, peak / GIB
+            stage, current / GIB, peak_memory() / GIB
         )
     )

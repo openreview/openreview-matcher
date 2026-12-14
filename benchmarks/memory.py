@@ -9,30 +9,21 @@ Memory grows with papers x reviewers, and the solvers add their own on top.
 
 import argparse
 import random
-import resource
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
-from matcher.encoder import Encoder  # noqa: E402
-from matcher.service.openreview_interface import (  # noqa: E402
-    ConfigNoteInterfaceV1,
-)
-from test_interface_matrices import (  # noqa: E402
+from fake_client import (  # noqa: E402
     AFFINITY,
     CONFLICT,
-    FakeClient,
+    RECOMMENDATION,
+    edge,
+    make_interface,
 )
-
-RECOMMENDATION = "Venue/Reviewers/-/Recommendation"
-MAXRSS_UNIT = 1 if sys.platform == "darwin" else 1024
-
-
-def peak_gib():
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return peak * MAXRSS_UNIT / 2**30
+from matcher.encoder import Encoder  # noqa: E402
+from matcher.memory import GIB, peak_memory  # noqa: E402
 
 
 def parse_args():
@@ -44,6 +35,9 @@ def parse_args():
         type=float,
         default=0.1,
         help="fraction of the reviewers with an affinity score for a paper",
+    )
+    parser.add_argument(
+        "--normalize", action="store_true", help="normalize the scores"
     )
     parser.add_argument(
         "--with-costs",
@@ -65,46 +59,45 @@ def main():
         rng = random.Random(invitation + paper)
         count = int(coverage[invitation] * args.reviewers)
         return [
-            {
-                "head": str(paper),
-                "tail": "~Reviewer{}".format(reviewer),
-                "weight": -1 if invitation == CONFLICT else rng.random(),
-            }
+            edge(
+                paper,
+                "~Reviewer{}".format(reviewer),
+                weight=-1 if invitation == CONFLICT else rng.random(),
+            )
             for reviewer in rng.sample(range(args.reviewers), count)
         ]
 
-    client = FakeClient(
-        ["paper{}".format(i) for i in range(args.papers)],
-        ["~Reviewer{}".format(i) for i in range(args.reviewers)],
-        edges,
-        {AFFINITY: {"weight": 1}, RECOMMENDATION: {"weight": 1}},
+    scores_specification = {
+        invitation: {"weight": 1, "normalize": args.normalize}
+        for invitation in (AFFINITY, RECOMMENDATION)
+    }
+    interface = make_interface(
+        edges, scores_specification, args.papers, args.reviewers
     )
-    interface = ConfigNoteInterfaceV1(client, "config")
-    interface._papers = client.papers
 
-    start = peak_gib()
+    start = peak_memory()
     encoder = Encoder(
         interface.reviewers,
         interface.papers,
         interface.constraints,
         interface.scores_by_type,
         interface.weight_by_type,
+        normalization_types=interface.normalization_types,
         probability_limits=interface.probability_limits,
     )
     if args.with_costs:
         encoder.cost_matrix
 
-    pairs = args.papers * args.reviewers
-    used = peak_gib() - start
+    used = peak_memory() - start
     print(
         "{} x {}, coverage {}: peak {:.2f} GiB over a {:.2f} GiB start, "
         "{:.1f} bytes per pair".format(
             args.papers,
             args.reviewers,
             args.coverage,
-            used,
-            start,
-            used * 2**30 / pairs,
+            used / GIB,
+            start / GIB,
+            used / (args.papers * args.reviewers),
         )
     )
 
