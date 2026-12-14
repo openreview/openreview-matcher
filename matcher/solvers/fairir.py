@@ -24,8 +24,10 @@ EXACT_TIME_LIMIT = 600
 # Score that the exact model gives up to bring a paper 1 closer to the makespan.
 SHORTFALL_PENALTY = 100
 
+# Variables that the LP can have to look for its infeasible constraints, which is slow.
+MAX_IIS_VARIABLES = 1_000_000
+
 MAX_ROUNDS = 50
-MAKESPAN_BACKOFF = 0.1
 
 NO_SOLUTION_MESSAGE = (
     "Solver could not find a solution. Try (1) increasing max papers "
@@ -38,6 +40,16 @@ def snap(value):
     """Return the nearest integer when the value is within the tolerance."""
     nearest = round(value)
     return nearest if abs(value - nearest) <= INTEGRALITY_TOLERANCE else value
+
+
+def is_feasible(model):
+    """Return whether an optimized model has a solution, or raise if Gurobi could not decide."""
+    if model.Status in (GRB.OPTIMAL, GRB.SUBOPTIMAL):
+        return True
+    # No model is unbounded: every variable has bounds or a penalty.
+    if model.Status in (GRB.INFEASIBLE, GRB.INF_OR_UNBD):
+        return False
+    raise RuntimeError(f"Gurobi stopped with status {model.Status}")
 
 
 class FairIR(Basic):
@@ -96,7 +108,7 @@ class FairIR(Basic):
                 paper_idxs.append(t[1])
 
         self.papers_by_reviewer = {r: [] for r in reviewer_idxs}
-        self.reviewers_by_paper = {p: [] for p in paper_idxs}
+        self.reviewers_by_paper = {p: [] for p in range(np.size(weights, axis=1))}
         self.rp_to_lp_idx = {r: {} for r in reviewer_idxs}
         for r, p in zip(reviewer_idxs, paper_idxs):
             self.papers_by_reviewer[r].append(p)
@@ -206,7 +218,7 @@ class FairIR(Basic):
         # coverage constraints.
         for p, cov in enumerate(self.coverages):
             reviewers = self.reviewers_by_paper[p]
-            self.m.addConstr(sum([self.lp_vars[self.r_to_lp_idx[i]][self._paper_number_to_lp_idx(i, p)]
+            self.m.addConstr(quicksum([self.lp_vars[self.r_to_lp_idx[i]][self._paper_number_to_lp_idx(i, p)]
                                   for i in reviewers]) == cov,
                              self.cov_constr_name(p))
 
@@ -237,17 +249,17 @@ class FairIR(Basic):
 
                     if comparator == '==':
                         adj_bound = bound if remaining_demand >= bound else remaining_demand
-                        self.m.addConstr(sum([self.lp_vars[self.r_to_lp_idx[i]][self._paper_number_to_lp_idx(i, p)]
+                        self.m.addConstr(quicksum([self.lp_vars[self.r_to_lp_idx[i]][self._paper_number_to_lp_idx(i, p)]
                                     for i in overlap]) == adj_bound,
                                     self.attr_constr_name(name, p))
                     elif comparator == '>=':
                         adj_bound = bound if remaining_demand >= bound else remaining_demand
-                        self.m.addConstr(sum([self.lp_vars[self.r_to_lp_idx[i]][self._paper_number_to_lp_idx(i, p)]
+                        self.m.addConstr(quicksum([self.lp_vars[self.r_to_lp_idx[i]][self._paper_number_to_lp_idx(i, p)]
                                     for i in overlap]) >= adj_bound,
                                     self.attr_constr_name(name, p))
                     elif comparator == '<=':
                         adj_bound = bound if num_forced <= bound else min(bound + num_forced, self.coverages[p])
-                        self.m.addConstr(sum([self.lp_vars[self.r_to_lp_idx[i]][self._paper_number_to_lp_idx(i, p)]
+                        self.m.addConstr(quicksum([self.lp_vars[self.r_to_lp_idx[i]][self._paper_number_to_lp_idx(i, p)]
                                     for i in overlap]) <= adj_bound,
                                     self.attr_constr_name(name, p))
                 # self._log_and_profile(f"Time to add {len(members)} {name} constraints: {time.time() - constraint_start}")
@@ -348,42 +360,6 @@ class FairIR(Basic):
         """Round the variable x_ij to val."""
         self.lp_vars[i][j].ub = val
         self.lp_vars[i][j].lb = val
-        
-    def fix_assignment_to_one_with_constraints(self, i, j, integral_assignments):
-        """Round the variable x_ij to 1 if the attribute constraints are obeyed : i - reviewer, j - paper"""
-        # NOTE
-        ## FIRST check integral assignments only - these should correspond to the true assignments
-        ## SECOND check lb == 1 or ub == 0 to check for assignments
-        if self.attr_constraints is not None:
-            for constraint_dict in self.attr_constraints:
-                bound, comparator, members =  constraint_dict['bound'], constraint_dict['comparator'], constraint_dict['members']
-                s = sum([integral_assignments[k][j] for k in members]) + 1 ## s = current total + 1 more assignment
-
-                # If leq constraint and adding 1 does not violate the bound, fix assignment
-                if comparator == '<=' and s < bound:
-                    self.fix_assignment(i, j, 1.0)
-                    integral_assignments[i][j] = 1.0
-        else:
-            self.fix_assignment(i, j, 1.0)
-            integral_assignments[i][j] = 1.0
-
-    def fix_assignment_to_zero_with_constraints(self, i, j, integral_assignments):
-        """Round the variable x_ij to 1 if the attribute constraints are obeyed : i - reviewer, j - paper"""
-        # NOTE
-        ## FIRST check integral assignments only - these should correspond to the true assignments
-        ## SECOND check lb == 1 or ub == 0 to check for assignments
-        if self.attr_constraints is not None:
-            for constraint_dict in self.attr_constraints:
-                bound, comparator, members =  constraint_dict['bound'], constraint_dict['comparator'], constraint_dict['members']
-                s = sum([integral_assignments[k][j] for k in members]) + 1 ## s = current total + 1 more assignment
-
-                # If geq or eq constraint and the bound is already satisfied, allow assignment to be 0
-                if (comparator == '==' or comparator == '>=') and s >= bound:
-                    self.fix_assignment(i, j, 0.0)
-                    integral_assignments[i][j] = 0.0
-        else:
-            self.fix_assignment(i, j, 0.0)
-            integral_assignments[i][j] = 0.0
 
     def find_ms(self):
         self._log_and_profile('#info FairIR:FIND_MS call')
@@ -409,12 +385,11 @@ class FairIR(Basic):
         self._log_and_profile('#info FairIR:Time to solve %s' % (time.time() - start))
         for i in range(10):
             self._log_and_profile('#info FairIR:ITERATION %s ms %s' % (i, ms))
-            if self.m.status == GRB.INFEASIBLE:
+            if not is_feasible(self.m):
                 mx = ms
                 ms -= (ms - mn) / 2.0
             else:
                 assert(best is None or ms >= best)
-                assert(self.m.status == GRB.OPTIMAL)
                 best = ms
                 mn = ms
                 ms += (mx - ms) / 2.0
@@ -486,7 +461,7 @@ class FairIR(Basic):
 
         self._log_and_profile('#info FairIR:Time to solve %s' % (time.time() - start))
 
-        if self.m.status != GRB.OPTIMAL and self.m.status != GRB.SUBOPTIMAL:
+        if not is_feasible(self.m):
             return None
 
         values = iter(self.lp_values())
@@ -504,12 +479,12 @@ class FairIR(Basic):
                     integral_assignments[i][j] = value
                     fixed += 1
 
-        frac = sum(len(values) for values in fractional_by_paper.values())
+        frac = sum(len(pairs) for pairs in fractional_by_paper.values())
         self._log_and_profile(f'#info FairIR:ROUND_FRACTIONAL END O(RP) loop\nfixed={fixed}, frac={frac}')
 
         relaxed = [
-            paper for paper, values in fractional_by_paper.items()
-            if len(values) in (2, 3) and paper in self.makespan_constraints
+            paper for paper, pairs in fractional_by_paper.items()
+            if len(pairs) in (2, 3) and paper in self.makespan_constraints
         ]
         self._log_and_profile(f'#info FairIR:ROUND_FRACTIONAL Relaxing local fairness n_papers={len(relaxed)}')
         for paper in relaxed:
@@ -535,7 +510,7 @@ class FairIR(Basic):
                     self._write_infeasible_constraints()
                     raise SolverException(NO_SOLUTION_MESSAGE)
                 infeasible_makespan = self.makespan
-                self.change_makespan(min(self.find_ms(), (1 - MAKESPAN_BACKOFF) * infeasible_makespan))
+                self.change_makespan(min(self.find_ms(), 0.9 * infeasible_makespan))
                 self._log_and_profile(f"#info INFEASIBLE RELAXING FAIRNESS {infeasible_makespan} -> {self.makespan} on {len(self.makespan_constraints)} Papers")
                 continue
 
@@ -547,16 +522,19 @@ class FairIR(Basic):
             if not can_progress:
                 if self._num_vars(fractional_by_paper) <= MAX_EXACT_VARIABLES or not self.makespan_constraints:
                     break
-                ms = (1 - MAKESPAN_BACKOFF) * self.makespan
-                self._log_and_profile(f"#info PROGRESS STALLED RELAXING FAIRNESS {self.makespan} -> {ms} on {len(self.makespan_constraints)} Papers")
-                self.change_makespan(ms)
+                self._log_and_profile(f"#info PROGRESS STALLED on {len(fractional_by_paper)} papers, too many to solve exactly: DROPPING FAIRNESS {self.makespan}")
+                self.change_makespan(0)
 
-        self._log_and_profile(f"#info PROGRESS STALLED on {len(fractional_by_paper)} papers, (reviewer, value) by paper for the first 100: {dict(list(fractional_by_paper.items())[:100])}")
+        stalled = {
+            int(paper): [(int(reviewer), value) for reviewer, value in pairs]
+            for paper, pairs in list(fractional_by_paper.items())[:100]
+        }
+        self._log_and_profile(f"#info PROGRESS STALLED on {len(fractional_by_paper)} papers, (reviewer, value) by paper for the first 100: {stalled}")
         self.solve_exactly(set(fractional_by_paper), integral_assignments)
         return integral_assignments
 
     def _write_infeasible_constraints(self):
-        if self.m.NumVars > MAX_EXACT_VARIABLES:
+        if self.m.NumVars > MAX_IIS_VARIABLES:
             return
         try:
             self.m.computeIIS()
@@ -588,12 +566,12 @@ class FairIR(Basic):
             model, exact_vars = self._exact_model(papers, integral_assignments)
             model.optimize()
             self._log_and_profile(f'#info RETURN FairIR:SOLVE_EXACTLY status={model.Status} solutions={model.SolCount}')
-            if model.SolCount > 0:
+            if model.Status == GRB.TIME_LIMIT and model.SolCount == 0:
+                raise RuntimeError("Solver ran out of time solving the papers that stalled")
+            if model.SolCount > 0 or is_feasible(model):
                 for (i, p), var in exact_vars.items():
                     integral_assignments[i][p] = round(var.X)
                 return
-            if model.Status == GRB.TIME_LIMIT:
-                raise RuntimeError("Solver ran out of time solving the papers that stalled")
             del model, exact_vars
             papers = self._add_neighbors(papers, integral_assignments)
         raise SolverException(NO_SOLUTION_MESSAGE)

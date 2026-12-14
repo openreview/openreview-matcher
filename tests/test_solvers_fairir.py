@@ -1,6 +1,7 @@
 from collections import namedtuple
 from unittest.mock import Mock
 import pytest
+from gurobipy import GRB
 from matcher.core import SolverException
 import numpy as np
 from matcher.solvers import FairIR
@@ -352,23 +353,42 @@ def at_most(bound, *groups):
 TRIANGLES = [(0, 1), (1, 2), (0, 2), (3, 4), (4, 5), (3, 5)]
 
 
+def fairir(
+    scores,
+    demands,
+    limits=None,
+    minimums=None,
+    maximums=1,
+    constraints=None,
+    **options,
+):
+    scores = np.array(scores, dtype=float)
+    num_reviewers = scores.shape[1]
+    if constraints is None:
+        constraints = np.zeros(scores.shape)
+    return FairIR(
+        minimums or [0] * num_reviewers,
+        [maximums] * num_reviewers,
+        demands,
+        encoder(scores, constraints, limits),
+        **options,
+    )
+
+
+def count_rounds(solver):
+    solver.round_fractional = Mock(wraps=solver.round_fractional)
+    return solver.round_fractional
+
+
 def test_solvers_fairir_overlapping_attribute_constraints():
     """
     Purpose: Overlapping limits can make half assignments optimal, with or
     without fairness. The solver must still return whole assignments.
     """
-    scores = np.array([[0.9, 0.9, 0.9, 0.1]])
-    solver = FairIR(
-        [0, 0, 0, 0],
-        [1, 1, 1, 1],
-        [2],
-        encoder(
-            scores,
-            np.zeros(scores.shape),
-            at_most(1, (0, 1), (1, 2), (0, 2)),
-        ),
+    solver = fairir(
+        [[0.9, 0.9, 0.9, 0.1]], [2], at_most(1, (0, 1), (1, 2), (0, 2))
     )
-    solver.round_fractional = Mock(wraps=solver.round_fractional)
+    rounds = count_rounds(solver)
 
     result = solver.solve()
 
@@ -376,7 +396,7 @@ def test_solvers_fairir_overlapping_attribute_constraints():
     assert result[0, :3].sum() == 1
     assert result[0, 3] == 1
     assert solver.solved
-    assert solver.round_fractional.call_count < 5
+    assert rounds.call_count < 5
 
 
 @pytest.mark.parametrize("seed", [0, 1, 56, 160])
@@ -399,12 +419,7 @@ def test_solvers_fairir_students_and_countries(seed):
     groups = [np.flatnonzero(student)] + [
         np.flatnonzero(country == index) for index in np.unique(country)
     ]
-    solver = FairIR(
-        [0] * num_reviewers,
-        [4] * num_reviewers,
-        [3] * num_papers,
-        encoder(scores, np.zeros(shape), at_most(2, *groups)),
-    )
+    solver = fairir(scores, [3] * num_papers, at_most(2, *groups), maximums=4)
 
     result = solver.solve()
 
@@ -430,11 +445,8 @@ def solver_with_locked_paper(forced=False):
     constraints = np.zeros(scores.shape)
     if forced:
         constraints[1, 6] = 1
-    return FairIR(
-        [0] * 8,
-        [1] * 8,
-        [3, 1],
-        encoder(scores, constraints, at_most(1, *TRIANGLES)),
+    return fairir(
+        scores, [3, 1], at_most(1, *TRIANGLES), constraints=constraints
     )
 
 
@@ -464,19 +476,13 @@ def test_solvers_fairir_only_fractional_solution():
     """
     Purpose: Stop early when only a fractional assignment meets the limits.
     """
-    scores = np.full((1, 6), 0.9)
-    solver = FairIR(
-        [0] * 6,
-        [1] * 6,
-        [3],
-        encoder(scores, np.zeros(scores.shape), at_most(1, *TRIANGLES)),
-    )
-    solver.round_fractional = Mock(wraps=solver.round_fractional)
+    solver = fairir([[0.9] * 6], [3], at_most(1, *TRIANGLES))
+    rounds = count_rounds(solver)
 
     with pytest.raises(SolverException, match="could not find a solution"):
         solver.solve()
 
-    assert solver.round_fractional.call_count < 5
+    assert rounds.call_count < 5
 
 
 def test_solvers_fairir_no_solution(tmp_path, monkeypatch):
@@ -484,40 +490,29 @@ def test_solvers_fairir_no_solution(tmp_path, monkeypatch):
     Purpose: Stop at the first round when no assignment meets the limits.
     """
     monkeypatch.chdir(tmp_path)
-    scores = np.full((1, 3), 0.9)
-    solver = FairIR(
-        [0] * 3,
-        [1] * 3,
-        [2],
-        encoder(scores, np.zeros(scores.shape), at_most(1, (0, 1, 2))),
-    )
-    solver.round_fractional = Mock(wraps=solver.round_fractional)
+    solver = fairir([[0.9] * 3], [2], at_most(1, (0, 1, 2)))
+    rounds = count_rounds(solver)
 
     with pytest.raises(SolverException, match="could not find a solution"):
         solver.solve()
 
-    assert solver.round_fractional.call_count == 1
+    assert rounds.call_count == 1
+    assert (tmp_path / "model.ilp").exists()
 
 
 def test_solvers_fairir_ignores_rounding_noise():
     """
     Purpose: Gurobi can return 0.9999999 for a whole assignment.
     """
-    scores = np.array([[0.9, 0.5, 0.1], [0.2, 0.8, 0.3]])
-    solver = FairIR(
-        [0, 0, 0],
-        [1, 1, 1],
-        [1, 1],
-        encoder(scores, np.zeros(scores.shape), None),
-    )
+    solver = fairir([[0.9, 0.5, 0.1], [0.2, 0.8, 0.3]], [1, 1])
     lp_values = solver.lp_values
     solver.lp_values = lambda: [abs(value - 1e-7) for value in lp_values()]
-    solver.round_fractional = Mock(wraps=solver.round_fractional)
+    rounds = count_rounds(solver)
 
     result = solver.solve()
 
     assert result.tolist() == [[1, 0, 0], [0, 1, 0]]
-    assert solver.round_fractional.call_count == 1
+    assert rounds.call_count == 1
 
 
 def test_solvers_fairir_dropped_fairness_stays_dropped():
@@ -525,13 +520,7 @@ def test_solvers_fairir_dropped_fairness_stays_dropped():
     Purpose: A paper whose fairness constraint was dropped must not get it
     back when the makespan changes.
     """
-    scores = np.array([[0.9, 0.5, 0.1], [0.2, 0.8, 0.3]])
-    solver = FairIR(
-        [0, 0, 0],
-        [1, 1, 1],
-        [1, 1],
-        encoder(scores, np.zeros(scores.shape), None),
-    )
+    solver = fairir([[0.9, 0.5, 0.1], [0.2, 0.8, 0.3]], [1, 1])
 
     def fairness():
         return {
@@ -558,15 +547,8 @@ def test_solvers_fairir_configured_makespan_too_high(
     without solution still stops early.
     """
     monkeypatch.chdir(tmp_path)
-    scores = np.full((1, 3), 0.9)
-    solver = FairIR(
-        [0] * 3,
-        [1] * 3,
-        [2],
-        encoder(scores, np.zeros(scores.shape), at_most(bound, (0, 1, 2))),
-        thresh=100,
-    )
-    solver.round_fractional = Mock(wraps=solver.round_fractional)
+    solver = fairir([[0.9] * 3], [2], at_most(bound, (0, 1, 2)), thresh=100)
+    rounds = count_rounds(solver)
 
     if solvable:
         assert solver.solve().sum() == 2
@@ -575,18 +557,7 @@ def test_solvers_fairir_configured_makespan_too_high(
         with pytest.raises(SolverException, match="could not find a solution"):
             solver.solve()
 
-    assert solver.round_fractional.call_count < 5
-
-
-def fairir(scores, demands, limits=None, minimums=None, maximums=1):
-    scores = np.array(scores, dtype=float)
-    num_reviewers = scores.shape[1]
-    return FairIR(
-        minimums or [0] * num_reviewers,
-        [maximums] * num_reviewers,
-        demands,
-        encoder(scores, np.zeros(scores.shape), limits),
-    )
+    assert rounds.call_count < 5
 
 
 def solve_exactly(solver, papers, makespan=0.0):
@@ -712,24 +683,27 @@ def test_solvers_fairir_drops_fairness_of_papers_with_few_fractions():
     assert solver.makespan_constraints == {}
 
 
-@pytest.mark.parametrize("max_variables, min_rounds", [(7, 1), (3, 10)])
+@pytest.mark.parametrize(
+    "max_variables, keeps_fairness", [(7, True), (3, False)]
+)
 def test_solvers_fairir_exact_step_is_too_large(
-    max_variables, min_rounds, monkeypatch
+    max_variables, keeps_fairness, monkeypatch
 ):
     """
     Purpose: The size limit is not reported as a match without solution. When
-    the papers that stall are over it, fairness is lowered as a last resort.
+    the papers that stall are over it, fairness is dropped as a last resort.
     """
     monkeypatch.setattr(
         "matcher.solvers.fairir.MAX_EXACT_VARIABLES", max_variables
     )
     solver = solver_with_locked_paper()
-    solver.round_fractional = Mock(wraps=solver.round_fractional)
+    rounds = count_rounds(solver)
 
     with pytest.raises(RuntimeError, match="too many papers"):
         solver.solve()
 
-    assert solver.round_fractional.call_count >= min_rounds
+    assert bool(solver.makespan > 0) == keeps_fairness
+    assert rounds.call_count < 5
 
 
 def test_solvers_fairir_exact_step_runs_out_of_time(monkeypatch):
@@ -752,3 +726,100 @@ def test_solvers_fairir_no_solution_without_diagnostics(tmp_path, monkeypatch):
 
     with pytest.raises(SolverException, match="could not find a solution"):
         solver.solve()
+
+
+def test_solvers_fairir_no_solution_in_a_large_match(tmp_path, monkeypatch):
+    """
+    Purpose: Finding the infeasible constraints of a large match is too slow.
+    """
+    monkeypatch.setattr("matcher.solvers.fairir.MAX_IIS_VARIABLES", 2)
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(SolverException, match="could not find a solution"):
+        fairir([[0.9] * 3], [2], at_most(1, (0, 1, 2))).solve()
+
+    assert not (tmp_path / "model.ilp").exists()
+
+
+@pytest.mark.parametrize("limits", [None, at_most(1, (0, 1))])
+def test_solvers_fairir_paper_without_reviewers(limits, tmp_path, monkeypatch):
+    """
+    Purpose: A paper whose reviewers all have a conflict or no score has no
+    solution, unless it needs no reviewers.
+    """
+    monkeypatch.chdir(tmp_path)
+    scores = [[0.9, 0.5], [0, 0]]
+
+    assert fairir(scores, [1, 0], limits).solve().tolist() == [[1, 0], [0, 0]]
+    with pytest.raises(SolverException, match="could not find a solution"):
+        fairir(scores, [1, 1], limits).solve()
+
+
+@pytest.mark.parametrize("makespan", [0, 0.5])
+def test_solvers_fairir_gurobi_failure(makespan):
+    """
+    Purpose: A failure of Gurobi is not reported as a match without solution.
+    """
+    solver = fairir([[0.9, 0.5]], [1], thresh=makespan)
+    model, solver.m = solver.m, Mock(Status=GRB.NUMERIC)
+
+    with pytest.raises(RuntimeError, match=f"status {GRB.NUMERIC}"):
+        solver.solve()
+
+
+def test_solvers_fairir_exact_step_uses_best_solution_in_time():
+    """
+    Purpose: A solution that Gurobi could not prove optimal in time is used.
+    """
+    solver = fairir([[0.9, 0.8, 0.1]], [2])
+    exact_model = solver._exact_model
+    models = []
+
+    def out_of_time(*args):
+        model, exact_vars = exact_model(*args)
+        model.optimize()
+        models.append(model)
+        return Mock(Status=GRB.TIME_LIMIT, SolCount=1), exact_vars
+
+    solver._exact_model = out_of_time
+
+    assert solve_exactly(solver, [0]) == [[0, 1]]
+
+
+def test_solvers_fairir_adds_papers_up_to_the_size_limit(monkeypatch):
+    """
+    Purpose: Adding papers does not exceed the size limit when some fit, and
+    the ones that hold a reviewer go first.
+    """
+    monkeypatch.setattr("matcher.solvers.fairir.MAX_EXACT_VARIABLES", 6)
+    solver = fairir(np.full((4, 2), 0.5), [1] * 4, maximums=4)
+    assignments = np.full((2, 4), -1.0)
+
+    assert solver._add_neighbors({0, 1}, assignments) == {0, 1, 2}
+    assignments[1, 3] = 1
+    assert solver._add_neighbors({0, 1}, assignments) == {0, 1, 3}
+
+
+def test_solvers_fairir_keeps_fairness_of_papers_with_many_fractions():
+    """
+    Purpose: Only 2 or 3 fractional assignments drop a paper's fairness.
+    """
+    solver = solver_with_locked_paper()
+    solver.change_makespan(0.5)
+
+    fractional_by_paper, _ = solver.round_fractional(np.full((8, 2), -1.0))
+
+    assert len(fractional_by_paper[0]) > 3
+    assert 0 in solver.makespan_constraints
+
+
+def test_solvers_fairir_logs_papers_that_stall(caplog):
+    """
+    Purpose: The log says which reviewers and papers are fractional.
+    """
+    caplog.set_level("DEBUG")
+
+    solver_with_locked_paper().solve()
+
+    assert "STALLED on 1 papers" in caplog.text
+    assert "{0: [(0, 0.5), (1, 0.5)" in caplog.text
