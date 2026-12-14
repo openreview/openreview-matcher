@@ -58,25 +58,30 @@ class FakeClient:
         self, invitation, head, groupby, domain, select="tail"
     ):
         self.requested_invitations.append(invitation)
-        fields = select.split(",")
-        values = [
-            {field: edge[field] for field in fields if field in edge}
-            for edge in self.edges(invitation, head)
-        ]
+        edges = self.edges(invitation, head)
+        if edges is None:
+            return []
         group = {"id": {"head": head}}
-        return [{**group, "values": values}] if values else [group]
+        if edges:
+            fields = select.split(",")
+            group["values"] = [
+                {field: edge[field] for field in fields if field in edge}
+                for edge in edges
+            ]
+        return [group]
 
 
 def make_interface(edges, scores_specification=None, papers=2, reviewers=3):
     """
     Return an interface whose papers are paper0, paper1... and reviewers are
     ~Reviewer0, ~Reviewer1... `edges` is a function of an invitation and a
-    paper, or a dict keyed by both.
+    paper, or a dict keyed by both. Without edges for a paper the API returns
+    no group, and an empty list stands for a group without values.
     """
     client = FakeClient(
         ["paper{}".format(i) for i in range(papers)],
         ["~Reviewer{}".format(i) for i in range(reviewers)],
-        edges if callable(edges) else lambda *key: edges.get(key, []),
+        edges if callable(edges) else lambda *key: edges.get(key),
         scores_specification or {AFFINITY: {"weight": 1}},
     )
     return ConfigNoteInterfaceV2(client, "config")

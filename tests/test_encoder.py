@@ -644,7 +644,11 @@ def test_encoder_constraint_values(value, encoded):
     assert encoder.constraint_matrix.tolist() == [[encoded]]
 
 
-@pytest.mark.parametrize("value", [-129, 128, 300.0, 0.9, -0.5, float("nan"), None, "", "high"])
+@pytest.mark.parametrize(
+    "value",
+    [-129, 128, 300.0, 10**400, 0.9, -0.5, float("nan"), None, "", "high"],
+    ids=lambda value: repr(value)[:8],
+)
 def test_encoder_rejects_unsupported_constraints(value):
     with pytest.raises(
         EncoderError, match="must be a whole number between -128 and 127"

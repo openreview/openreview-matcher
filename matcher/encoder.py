@@ -34,7 +34,7 @@ def encode_constraint(value):
     """Convert a constraint to an integer that fits the constraint matrix."""
     try:
         constraint = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         constraint = float("nan")
     if (
         not constraint.is_integer()

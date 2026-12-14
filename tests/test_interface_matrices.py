@@ -22,13 +22,16 @@ def test_scores_are_loaded_into_a_matrix_with_the_default():
                 edge("paper0", "~NotInGroup2", weight="invalid"),
                 {"head": "paper0", "weight": 0.9},
             ],
+            (AFFINITY, "paper1"): [],
         },
         {AFFINITY: {"weight": 1, "default": 0.1}},
+        papers=3,
     )
 
     assert list(interface.scores_by_type) == [AFFINITY]
     assert interface.scores_by_type[AFFINITY].tolist() == [
         [0.1, 0.1, 0.5],
+        [0.1, 0.1, 0.1],
         [0.1, 0.1, 0.1],
     ]
 
@@ -75,10 +78,12 @@ def test_conflicts_are_loaded_into_a_one_byte_matrix():
     assert interface.constraints.tolist() == [[0, -1, 0], [0, 0, 1]]
 
 
-@pytest.mark.parametrize("weight", [300, -0.5, "high", None])
-def test_unsupported_conflict_is_reported(weight):
+@pytest.mark.parametrize(
+    "values", [{"weight": 300}, {"weight": -0.5}, {"weight": "high"}, {}]
+)
+def test_unsupported_conflict_is_reported(values):
     interface = make_interface(
-        {(CONFLICT, "paper0"): [edge("paper0", "~Reviewer1", weight=weight)]}
+        {(CONFLICT, "paper0"): [edge("paper0", "~Reviewer1", **values)]}
     )
 
     with pytest.raises(EncoderError, match="must be a whole number"):
@@ -137,6 +142,20 @@ def test_loading_stops_at_the_first_invalid_score():
     )
 
     with pytest.raises(EncoderError, match="neither float nor int"):
+        interface.scores_by_type[AFFINITY]
+
+    assert len(interface.client.requested_invitations) < papers / 2
+
+
+def test_loading_stops_when_a_request_fails():
+    papers = 200
+
+    def edges(invitation, head):
+        raise ConnectionError("no response")
+
+    interface = make_interface(edges, papers=papers)
+
+    with pytest.raises(ConnectionError, match="no response"):
         interface.scores_by_type[AFFINITY]
 
     assert len(interface.client.requested_invitations) < papers / 2
