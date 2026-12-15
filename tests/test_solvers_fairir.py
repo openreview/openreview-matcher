@@ -1075,6 +1075,7 @@ def test_solvers_fairir_infeasible_makespan_always_decreases():
 
     assert solver.solve().sum() == 2
     assert rounds.call_count == 2
+    assert solver.makespan == pytest.approx(0.9 * 1.9)
 
 
 def test_solvers_fairir_paper_with_0_demand_keeps_fairness():
