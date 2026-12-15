@@ -1,7 +1,6 @@
 import numpy as np
 import time
 import uuid
-import argparse
 
 from gurobipy import *
 
@@ -114,10 +113,6 @@ class Basic(object):
     def status(self):
         """Return the status code of the solver."""
         return self.m.status
-
-    def turn_on_verbosity(self):
-        """Turn on vurbosity for debugging."""
-        self.m.setParam('OutputFlag', 1)
 
     def objective_val(self):
         """Get the objective value of a solved lp."""
