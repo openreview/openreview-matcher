@@ -467,12 +467,15 @@ def test_solvers_fairir_reassigns_other_papers_when_needed(
     """
     Purpose: When the papers with fractional assignments have no solution of
     their own, the papers that hold their reviewers are solved with them. Also
-    when rounding runs out of rounds.
+    when rounding runs out of rounds, which keeps fairness.
     """
     monkeypatch.setattr("matcher.solvers.fairir.MAX_ROUNDS", max_rounds)
 
-    result = solver_with_locked_paper().solve()
+    solver = solver_with_locked_paper()
 
+    result = solver.solve()
+
+    assert solver.makespan > 0
     assert result.sum(axis=1).tolist() == [3, 1]
     assert result[0, :3].sum() == 1
     assert result[0, 3:6].sum() == 1
@@ -830,7 +833,7 @@ def test_solvers_fairir_gurobi_failure(makespan):
     # Gurobi frees a model that nothing refers to.
     _model, solver.m = solver.m, Mock(Status=GRB.NUMERIC)
 
-    with pytest.raises(RuntimeError, match=f"status {GRB.NUMERIC}"):
+    with pytest.raises(RuntimeError, match="status NUMERIC"):
         solver.solve()
 
 
@@ -929,7 +932,7 @@ def test_solvers_fairir_gurobi_failure_in_exact_step(solutions):
         return_value=(Mock(Status=GRB.NUMERIC, SolCount=solutions), {})
     )
 
-    with pytest.raises(RuntimeError, match=f"status {GRB.NUMERIC}"):
+    with pytest.raises(RuntimeError, match="status NUMERIC"):
         solver.solve()
 
 
@@ -976,6 +979,42 @@ def test_solvers_fairir_continues_after_dropping_fairness(
 
     assert solver.solve().tolist() == [[1, 0], [0, 1]]
     assert solver.makespan == 0
+
+
+def test_solvers_fairir_continues_when_last_round_relaxes_every_paper(
+    monkeypatch,
+):
+    """
+    Purpose: The last round drops the fairness of both papers itself, and they
+    still get the round without fairness that makes them whole.
+    """
+    monkeypatch.setattr("matcher.solvers.fairir.MAX_EXACT_VARIABLES", 0)
+    monkeypatch.setattr("matcher.solvers.fairir.MAX_ROUNDS", 1)
+    solver = fairir([[0.9, 0.1], [0.9, 0.1]], [1, 1])
+    rounds = count_rounds(solver)
+
+    result = solver.solve()
+
+    assert result.sum(axis=0).tolist() == [1, 1]
+    assert result.sum(axis=1).tolist() == [1, 1]
+    assert rounds.call_count == 2
+
+
+def test_solvers_fairir_locks_assignments_that_were_almost_whole():
+    """
+    Purpose: 0.9999 is not whole yet, so becoming 1 in a later round is
+    progress.
+    """
+    solver = fairir(np.full((1, 4), 0.5), [2])
+    assignments = np.full((4, 1), -1, dtype=np.float16)
+    rounds = [[0.9999, 0.5, 0.5001, 0], [1, 0.5, 0.5, 0]]
+    solver.lp_values = lambda: rounds.pop(0)
+
+    solver.round_fractional(assignments)
+    _, can_progress = solver.round_fractional(assignments)
+
+    assert can_progress
+    assert solver.lp_vars[0][0].LB == 1
 
 
 def test_solvers_fairir_infeasible_makespan_always_decreases():
