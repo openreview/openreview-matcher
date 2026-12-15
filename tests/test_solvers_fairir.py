@@ -770,6 +770,19 @@ def test_solvers_fairir_exact_step_counts_the_load_of_locked_papers():
     assert assignments.tolist() == [[0, 1, 1], [1, 0, 0]]
 
 
+def test_solvers_fairir_locked_papers_count_towards_the_minimum_load():
+    """
+    Purpose: Reviewer 0 needs one paper and already has paper 1, so paper 0
+    goes to reviewer 1, who is better for it.
+    """
+    solver = fairir([[0.1, 0.9], [0.9, 0]], [1, 1], None, [1, 0], maximums=2)
+    assignments = np.array([[-1.0, 1], [-1, 0]])
+
+    solver.solve_exactly({0}, assignments)
+
+    assert assignments.tolist() == [[0, 1], [1, 0]]
+
+
 @pytest.mark.parametrize(
     "limits, minimums, expected",
     [
@@ -1101,6 +1114,21 @@ def test_solvers_fairir_logs_papers_that_stall(
     assert "{0: [(0, 0.5), (1, 0.5)" in log
 
 
+def test_solvers_fairir_logs_only_the_first_papers_that_stall(caplog):
+    """
+    Purpose: A match where many papers stall does not flood the log.
+    """
+    caplog.set_level("DEBUG")
+
+    fairir([[0.9]], [1])._log_stalled(
+        {paper: [(0, 0.5), (1, 0.5)] for paper in range(101)}
+    )
+
+    assert "STALLED on 101 papers" in caplog.text
+    assert "99: [(0, 0.5)" in caplog.text
+    assert "100: [(0, 0.5)" not in caplog.text
+
+
 @pytest.mark.parametrize("solutions", [0, 1])
 def test_solvers_fairir_gurobi_failure_in_exact_step(solutions):
     """
@@ -1199,6 +1227,8 @@ def test_solvers_fairir_locks_assignments_that_were_almost_whole():
     solver.lp_values = lambda: rounds.pop(0)
 
     solver.round_fractional(assignments)
+    assert solver.lp_vars[3][0].UB == 0
+
     _, can_progress = solver.round_fractional(assignments)
 
     assert can_progress

@@ -324,7 +324,7 @@ class FairIR:
         self._log_and_profile("Finished checking graph inputs")
 
     def attr_constr_name(self, n, p):
-        """Name of the makespan constraint for paper p."""
+        """Name of the attribute constraint for paper p."""
         return '%s%s' % (n, p)
 
     def ms_constr_name(self, p):
@@ -372,8 +372,7 @@ class FairIR:
         self.lp_vars[i][j].lb = val
 
     def find_ms(self):
-        self._log_and_profile('#info FairIR:FIND_MS call')
-        """Find an the highest possible makespan.
+        """Find the highest possible makespan.
 
         Perform a binary search on the makespan value. Each time, solve the
         makespan LP without the integrality constraint. If we can find a
@@ -385,6 +384,7 @@ class FairIR:
         Return:
             Highest feasible makespan value found.
         """
+        self._log_and_profile("#info FairIR:FIND_MS call")
         mn = 0.0
         mx = np.max(self.weights) * np.max(self.coverages)
         ms = mx
