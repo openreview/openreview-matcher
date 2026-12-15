@@ -539,7 +539,7 @@ def test_integration_many_attribute_constraints(
     matcher_status = wait_for_status(
         openreview_client, config_note["note"]["id"], api_version=2
     )
-    assert matcher_status.content["status"]["value"] == "Error"
+    assert matcher_status.content["status"]["value"] == "No Solution"
 
     paper_assignment_edges = openreview_client.get_edges_count(
         label="integration-test-constraints",
