@@ -908,6 +908,25 @@ def test_solvers_fairir_exact_step_uses_best_solution_in_time():
     assert solve_exactly(solver, [0]) == [[0, 1]]
 
 
+def test_solvers_fairir_exact_step_ignores_rounding_noise():
+    """
+    Purpose: Gurobi can return 0.9999999 for a binary variable.
+    """
+    solver = fairir([[0.9, 0.8, 0.1]], [2])
+    values = {(0, 0): 1 - 1e-7, (1, 0): 1, (2, 0): 1e-7}
+    solver._exact_model = Mock(
+        return_value=(
+            Mock(Status=GRB.OPTIMAL),
+            {pair: Mock(X=value) for pair, value in values.items()},
+        )
+    )
+    assignments = np.full((3, 1), -1.0)
+
+    solver.solve_exactly({0}, assignments)
+
+    assert assignments.tolist() == [[1], [1], [0]]
+
+
 @pytest.mark.parametrize(
     "reviewers, size_limit, papers, holder, expected",
     [
