@@ -748,10 +748,11 @@ def test_solvers_fairir_drops_fairness_of_papers_with_few_fractions():
 
 
 @pytest.mark.parametrize(
-    "max_variables, keeps_fairness", [(7, True), (3, False)]
+    "max_variables, keeps_fairness, solved",
+    [(8, True, [{0}]), (7, False, [{0}]), (3, False, [])],
 )
 def test_solvers_fairir_exact_step_is_too_large(
-    max_variables, keeps_fairness, monkeypatch
+    max_variables, keeps_fairness, solved, monkeypatch
 ):
     """
     Purpose: The size limit is not reported as a match without solution. When
@@ -768,9 +769,53 @@ def test_solvers_fairir_exact_step_is_too_large(
         solver.solve()
 
     papers = [call.args[0] for call in solver._exact_model.call_args_list]
-    assert papers == ([{0}] if keeps_fairness else [])
+    assert papers == solved
     assert bool(solver.makespan > 0) == keeps_fairness
     assert rounds.call_count < 5
+
+
+@pytest.mark.parametrize("makespan, shortfalls", [(0.5, 2), (0, 0)])
+def test_solvers_fairir_size_limit_counts_every_variable(makespan, shortfalls):
+    """
+    Purpose: The exact model has a variable for each assignment and, with
+    fairness, one more for each paper.
+    """
+    solver = solver_with_locked_paper()
+    solver.change_makespan(makespan)
+
+    model, _ = solver._exact_model({0, 1}, np.full((8, 2), -1.0))
+    model.update()
+
+    assert model.NumVars == 9 + shortfalls
+    assert solver._num_vars({0, 1}) == model.NumVars
+
+
+@pytest.mark.parametrize(
+    "max_variables, keeps_fairness", [(5, True), (4, False)]
+)
+def test_solvers_fairir_drops_fairness_that_does_not_fit(
+    max_variables, keeps_fairness, monkeypatch
+):
+    """
+    Purpose: A paper that only fits in the exact step without fairness is
+    solved, even when rounding has already relaxed its constraint.
+    """
+    monkeypatch.setattr(
+        "matcher.solvers.fairir.MAX_EXACT_VARIABLES", max_variables
+    )
+    solver = fairir(
+        [[0.9, 0.9, 0.9, 0.1]],
+        [2],
+        at_most(1, (0, 1), (1, 2), (0, 2)),
+        thresh=0.5,
+    )
+    solver.m.remove(solver.makespan_constraints.pop(0))
+
+    result = solver.solve()
+
+    assert result[0, :3].sum() == 1
+    assert result[0, 3] == 1
+    assert (solver.makespan > 0) == keeps_fairness
 
 
 def test_solvers_fairir_exact_step_runs_out_of_time(monkeypatch):
@@ -896,6 +941,22 @@ def test_solvers_fairir_adds_papers_little_by_little(
         assignments[1, holder] = 1
 
     assert solver._add_neighbors(papers, assignments) == expected
+
+
+@pytest.mark.parametrize("size_limit, expected", [(6, {0, 1}), (5, {0, 2})])
+def test_solvers_fairir_adds_papers_that_fit_with_fairness(
+    size_limit, expected, monkeypatch
+):
+    """
+    Purpose: The variables that measure fairness use up the size limit too.
+    """
+    monkeypatch.setattr(
+        "matcher.solvers.fairir.MAX_EXACT_VARIABLES", size_limit
+    )
+    solver = fairir([[0.5, 0, 0], [0.5] * 3, [0.5, 0.5, 0]], [1] * 3)
+    solver.change_makespan(0.5)
+
+    assert solver._add_neighbors({0}, np.full((3, 3), -1.0)) == expected
 
 
 def test_solvers_fairir_keeps_fairness_of_papers_with_many_fractions():
