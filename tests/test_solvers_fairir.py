@@ -376,6 +376,14 @@ def fairir(
     )
 
 
+def fairness(solver):
+    return {
+        constraint.ConstrName: constraint.RHS
+        for constraint in solver.m.getConstrs()
+        if constraint.ConstrName.startswith("ms")
+    }
+
+
 def count_rounds(solver):
     solver.round_fractional = Mock(wraps=solver.round_fractional)
     return solver.round_fractional
@@ -532,21 +540,14 @@ def test_solvers_fairir_dropped_fairness_stays_dropped():
     solver = fairir(np.full((2, 4), 0.5), [1, 1], maximums=2)
     solver.lp_values = lambda: [0.3, 0.25, 0.3, 0.25, 0.4, 0.25, 0, 0.25]
 
-    def fairness():
-        return {
-            constraint.ConstrName: constraint.RHS
-            for constraint in solver.m.getConstrs()
-            if constraint.ConstrName.startswith("ms")
-        }
-
     solver.change_makespan(0.2)
-    assert fairness() == {"ms0": 0.2, "ms1": 0.2}
+    assert fairness(solver) == {"ms0": 0.2, "ms1": 0.2}
     solver.round_fractional(np.full((4, 2), -1.0))
-    assert fairness() == {"ms1": 0.2}
+    assert fairness(solver) == {"ms1": 0.2}
     solver.change_makespan(0.1)
-    assert fairness() == {"ms1": 0.1}
+    assert fairness(solver) == {"ms1": 0.1}
     solver.change_makespan(0.0)
-    assert fairness() == {}
+    assert fairness(solver) == {}
 
 
 @pytest.mark.parametrize("bound, solvable", [(2, True), (1, False)])
@@ -740,10 +741,7 @@ def test_solvers_fairir_drops_fairness_of_papers_with_few_fractions():
     assert sorted(fractional_by_paper) == [0, 1]
     assert can_progress
     assert solver.makespan_constraints == {}
-    assert not any(
-        constraint.ConstrName.startswith("ms")
-        for constraint in solver.m.getConstrs()
-    )
+    assert fairness(solver) == {}
 
 
 @pytest.mark.parametrize(
@@ -1013,19 +1011,6 @@ def test_solvers_fairir_solves_only_the_papers_that_stall_exactly():
 
     papers = [call.args[0] for call in solver._exact_model.call_args_list]
     assert papers == [{0}, {0, 1}]
-
-
-def test_solvers_fairir_drops_fairness_up_to_3_fractions():
-    """
-    Purpose: Paper 0 has 3 fractional assignments and paper 1 has 4.
-    """
-    solver = fairir(np.full((2, 4), 0.5), [1, 1], maximums=2)
-    solver.change_makespan(0.1)
-    solver.lp_values = lambda: [0.3, 0.25, 0.3, 0.25, 0.4, 0.25, 0, 0.25]
-
-    solver.round_fractional(np.full((4, 2), -1.0))
-
-    assert list(solver.makespan_constraints) == [1]
 
 
 def test_solvers_fairir_no_demand():

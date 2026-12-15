@@ -422,8 +422,7 @@ class FairIR(Basic):
             ms = self.makespan
         self.change_makespan(ms)
         integral_assignments = self.round_fraction_iteration()
-        self.solution = np.empty(integral_assignments.shape)
-        np.equal(integral_assignments, 1, out=self.solution)
+        self.solution = (integral_assignments == 1).astype(float)
         self.solved = True
 
         self._log_and_profile('#info RETURN FairIR:SOLVE call')
@@ -614,14 +613,13 @@ class FairIR(Basic):
             for p in papers for i in self.reviewers_by_paper[p]
         }
 
-        constraints, left_sides, bounds = {}, {}, {}
+        constraints, left_sides = {}, {}
         for (i, p), var in exact_vars.items():
             for constraint, coefficient in self._constraints_of(i, p):
                 index = constraint.index
                 if index not in constraints:
                     constraints[index] = constraint
                     left_sides[index] = LinExpr()
-                    bounds[index] = constraint.RHS
                 left_sides[index].addTerms(coefficient, var)
         for p in papers:
             if p in self.makespan_constraints:
@@ -632,10 +630,10 @@ class FairIR(Basic):
                 if p not in papers:
                     for constraint, coefficient in self._constraints_of(i, p):
                         if constraint.index in constraints:
-                            bounds[constraint.index] -= coefficient
+                            left_sides[constraint.index].addConstant(coefficient)
 
         for index, constraint in constraints.items():
-            model.addLConstr(left_sides[index], constraint.Sense, bounds[index])
+            model.addLConstr(left_sides[index], constraint.Sense, constraint.RHS)
 
         score = quicksum(self.weights[i, p] * var for (i, p), var in exact_vars.items())
         model.setObjectiveN(score, 0, priority=0)
