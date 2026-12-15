@@ -515,7 +515,7 @@ class FairIR(Basic):
             self._log_and_profile(f"#info PROGRESS {num_assigned}/{demand}")
             if not fractional_by_paper:
                 return integral_assignments
-            if not can_progress:
+            if not can_progress or count == rounds:
                 if self._num_vars(fractional_by_paper) <= MAX_EXACT_VARIABLES or not self.makespan_constraints:
                     break
                 self._log_and_profile(f"#info PROGRESS STALLED on {len(fractional_by_paper)} papers, too many to solve exactly: DROPPING FAIRNESS {self.makespan}")

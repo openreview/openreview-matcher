@@ -956,19 +956,22 @@ def test_solvers_fairir_snap(value, expected):
     assert snap(value) == expected
 
 
-@pytest.mark.parametrize("max_rounds", [50, 1])
+@pytest.mark.parametrize(
+    "max_rounds, progress", [(50, False), (1, False), (1, True)]
+)
 def test_solvers_fairir_continues_after_dropping_fairness(
-    max_rounds, monkeypatch
+    max_rounds, progress, monkeypatch
 ):
     """
     Purpose: Papers that are too many to solve exactly can be whole again
-    without fairness, even when fairness is dropped in the last round.
+    without fairness, even when the last round stalls or still makes some
+    progress.
     """
     monkeypatch.setattr("matcher.solvers.fairir.MAX_EXACT_VARIABLES", 0)
     monkeypatch.setattr("matcher.solvers.fairir.MAX_ROUNDS", max_rounds)
     solver = fairir([[0.9, 0.5], [0.2, 0.8]], [1, 1])
     round_fractional = solver.round_fractional
-    stalled = [({0: [(0, 0.5), (1, 0.5)]}, False)]
+    stalled = [({0: [(0, 0.5), (1, 0.5)]}, progress)]
     solver.round_fractional = lambda *args: (
         stalled.pop() if stalled else round_fractional(*args)
     )
