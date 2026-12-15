@@ -920,13 +920,15 @@ def test_solvers_fairir_logs_papers_that_stall(caplog):
     assert "{0: [(0, 0.5), (1, 0.5)" in caplog.text
 
 
-def test_solvers_fairir_gurobi_failure_in_exact_step():
+@pytest.mark.parametrize("solutions", [0, 1])
+def test_solvers_fairir_gurobi_failure_in_exact_step(solutions):
     """
-    Purpose: Other papers are not added after a failure of Gurobi.
+    Purpose: Other papers are not added after a failure of Gurobi, and a
+    solution found before the failure is not used.
     """
     solver = solver_with_locked_paper()
     solver._exact_model = Mock(
-        return_value=(Mock(Status=GRB.NUMERIC, SolCount=0), {})
+        return_value=(Mock(Status=GRB.NUMERIC, SolCount=solutions), {})
     )
 
     with pytest.raises(RuntimeError, match=f"status {GRB.NUMERIC}"):
@@ -954,12 +956,16 @@ def test_solvers_fairir_snap(value, expected):
     assert snap(value) == expected
 
 
-def test_solvers_fairir_continues_after_dropping_fairness(monkeypatch):
+@pytest.mark.parametrize("max_rounds", [50, 1])
+def test_solvers_fairir_continues_after_dropping_fairness(
+    max_rounds, monkeypatch
+):
     """
     Purpose: Papers that are too many to solve exactly can be whole again
-    without fairness.
+    without fairness, even when fairness is dropped in the last round.
     """
     monkeypatch.setattr("matcher.solvers.fairir.MAX_EXACT_VARIABLES", 0)
+    monkeypatch.setattr("matcher.solvers.fairir.MAX_ROUNDS", max_rounds)
     solver = fairir([[0.9, 0.5], [0.2, 0.8]], [1, 1])
     round_fractional = solver.round_fractional
     stalled = [({0: [(0, 0.5), (1, 0.5)]}, False)]

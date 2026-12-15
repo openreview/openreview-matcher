@@ -496,8 +496,11 @@ class FairIR(Basic):
         integral_assignments = np.full((self.n_rev, self.n_pap), -1, dtype=np.float16)
         demand = sum(self.coverages)
         fractional_by_paper = {}
-        for count in range(MAX_ROUNDS):
+        rounds = MAX_ROUNDS
+        count = 0
+        while count < rounds:
             result = self.round_fractional(integral_assignments, count)
+            count += 1
             if result is None:
                 if self.makespan <= 0:
                     self._write_infeasible_constraints()
@@ -517,6 +520,8 @@ class FairIR(Basic):
                     break
                 self._log_and_profile(f"#info PROGRESS STALLED on {len(fractional_by_paper)} papers, too many to solve exactly: DROPPING FAIRNESS {self.makespan}")
                 self.change_makespan(0)
+                # Only a round without fairness can make these papers whole.
+                rounds += 1
 
         stalled = {
             int(paper): [(int(reviewer), value) for reviewer, value in pairs]
@@ -564,7 +569,7 @@ class FairIR(Basic):
             self._log_and_profile(f'#info RETURN FairIR:SOLVE_EXACTLY status={model.Status} solutions={model.SolCount}')
             if model.Status == GRB.TIME_LIMIT and model.SolCount == 0:
                 raise RuntimeError("Solver ran out of time solving the papers that stalled")
-            if model.SolCount > 0 or is_feasible(model):
+            if model.Status == GRB.TIME_LIMIT or is_feasible(model):
                 for (i, p), var in exact_vars.items():
                     integral_assignments[i][p] = round(var.X)
                 return
