@@ -1,7 +1,7 @@
 from collections import namedtuple
 from unittest.mock import Mock
 import pytest
-from gurobipy import GRB
+from gurobipy import GRB, Model
 from matcher.core import SolverException
 import numpy as np
 from matcher.solvers import FairIR
@@ -407,6 +407,72 @@ def test_solvers_fairir_overlapping_attribute_constraints(scores):
     assert result[0, 3] == 1
     assert solver.solved
     assert rounds.call_count < 5
+
+
+def has_solution(scores, demand, groups, maximum):
+    """Return whether a model without rounding or fairness has a solution."""
+    num_papers, num_reviewers = scores.shape
+    model = Model()
+    assigned = model.addMVar(scores.shape, vtype=GRB.BINARY)
+    model.addConstr(assigned.sum(axis=1) == demand)
+    model.addConstr(assigned.sum(axis=0) <= maximum)
+    for members in groups:
+        model.addConstr(assigned[:, members].sum(axis=1) <= 1)
+    for paper, reviewer in np.argwhere(scores == 0).tolist():
+        assigned[paper, reviewer].UB = 0
+    model.optimize()
+    return model.Status == GRB.OPTIMAL
+
+
+def test_solvers_fairir_finds_every_match_with_a_solution(
+    tmp_path, monkeypatch
+):
+    """
+    Purpose: An independent exact solver agrees on which random matches have a
+    solution, when every reviewer is in two groups.
+    """
+    monkeypatch.chdir(tmp_path)
+    solved, num_exact = [], 0
+    for seed in range(200):
+        random = np.random.default_rng(seed)
+        num_papers = random.integers(2, 7)
+        num_reviewers = random.integers(6, 13)
+        demand = random.integers(2, 4)
+        maximum = -(-num_papers * demand // num_reviewers)
+        scores = random.uniform(0.05, 1, (num_papers, num_reviewers)).round(2)
+        scores[random.random(scores.shape) < 0.1] = 0
+        groups = [
+            members.tolist()
+            for _ in range(2)
+            for members in np.array_split(
+                random.permutation(num_reviewers), num_reviewers // 3
+            )
+        ]
+        solver = fairir(
+            scores,
+            [demand] * num_papers,
+            at_most(1, *groups),
+            maximums=maximum,
+        )
+        solver.solve_exactly = Mock(wraps=solver.solve_exactly)
+
+        try:
+            result = solver.solve()
+        except SolverException:
+            result = None
+
+        solved.append(result is not None)
+        num_exact += solver.solve_exactly.called
+        assert solved[-1] == has_solution(scores, demand, groups, maximum)
+        if result is not None:
+            assert (result.sum(axis=1) == demand).all()
+            assert (result.sum(axis=0) <= maximum).all()
+            assert (scores[result == 1] > 0).all()
+            for members in groups:
+                assert (result[:, members].sum(axis=1) <= 1).all()
+
+    assert 0 < sum(solved) < len(solved)
+    assert num_exact > 0
 
 
 @pytest.mark.parametrize("seed", [56, 160])
@@ -840,6 +906,23 @@ def test_solvers_fairir_no_solution_without_diagnostics(tmp_path, monkeypatch):
         solver.solve()
 
 
+def test_solvers_fairir_no_solution_when_diagnostics_take_too_long(
+    tmp_path, caplog, monkeypatch
+):
+    """
+    Purpose: Looking for the infeasible constraints stops at its time limit.
+    """
+    monkeypatch.setattr("matcher.solvers.fairir.IIS_TIME_LIMIT", 0)
+    monkeypatch.chdir(tmp_path)
+    caplog.set_level("DEBUG")
+
+    with pytest.raises(SolverException, match="could not find a solution"):
+        fairir([[0.9] * 3], [2], at_most(1, (0, 1, 2))).solve()
+
+    assert not (tmp_path / "model.ilp").exists()
+    assert "constraints could not be written" in caplog.text
+
+
 def test_solvers_fairir_no_solution_in_a_large_match(tmp_path, monkeypatch):
     """
     Purpose: Finding the infeasible constraints of a large match is too slow.
@@ -995,16 +1078,27 @@ def test_solvers_fairir_keeps_fairness_of_papers_with_many_fractions():
     assert not solver.round_fractional(assignments)[1]
 
 
-def test_solvers_fairir_logs_papers_that_stall(caplog):
+@pytest.mark.parametrize("max_variables", [5, 4])
+def test_solvers_fairir_logs_papers_that_stall(
+    max_variables, caplog, monkeypatch
+):
     """
-    Purpose: The log says which reviewers and papers are fractional.
+    Purpose: The log says which reviewers and papers are fractional, also when
+    they are too many to solve exactly with fairness.
     """
+    monkeypatch.setattr(
+        "matcher.solvers.fairir.MAX_EXACT_VARIABLES", max_variables
+    )
     caplog.set_level("DEBUG")
 
-    solver_with_locked_paper().solve()
+    fairir(
+        [[0.9, 0.9, 0.9, 0.1]], [2], at_most(1, (0, 1), (1, 2), (0, 2))
+    ).solve()
 
-    assert "STALLED on 1 papers" in caplog.text
-    assert "{0: [(0, 0.5), (1, 0.5)" in caplog.text
+    log, *after_drop = caplog.text.split("DROPPING FAIRNESS")
+    assert bool(after_drop) == (max_variables == 4)
+    assert "STALLED on 1 papers" in log
+    assert "{0: [(0, 0.5), (1, 0.5)" in log
 
 
 @pytest.mark.parametrize("solutions", [0, 1])
@@ -1100,7 +1194,7 @@ def test_solvers_fairir_locks_assignments_that_were_almost_whole():
     progress.
     """
     solver = fairir(np.full((1, 4), 0.5), [2])
-    assignments = np.full((4, 1), -1, dtype=np.float16)
+    assignments = np.full((4, 1), -1, dtype=np.int8)
     rounds = [[0.9999, 0.5, 0.5001, 0], [1, 0.5, 0.5, 0]]
     solver.lp_values = lambda: rounds.pop(0)
 
@@ -1157,6 +1251,17 @@ def test_solvers_fairir_infeasible_makespan_always_decreases():
     assert solver.solve().sum() == 2
     assert rounds.call_count == 2
     assert solver.makespan == pytest.approx(0.9 * 1.9)
+
+
+def test_solvers_fairir_infeasible_makespan_decreases_only_as_needed():
+    """
+    Purpose: 1.8 is the highest makespan that two reviewers can reach.
+    """
+    solver = fairir([[0.9] * 3], [2], thresh=1.9)
+
+    solver.solve()
+
+    assert solver.makespan == pytest.approx(1.8)
 
 
 def test_solvers_fairir_paper_with_0_demand_keeps_fairness():

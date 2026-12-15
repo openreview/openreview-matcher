@@ -22,6 +22,9 @@ EXACT_TIME_LIMIT = 600
 # Variables that the LP can have to look for its infeasible constraints, which is slow.
 MAX_IIS_VARIABLES = 1_000_000
 
+# Seconds that Gurobi can spend looking for them.
+IIS_TIME_LIMIT = 600
+
 MAX_ROUNDS = 50
 
 NO_SOLUTION_MESSAGE = (
@@ -90,10 +93,8 @@ class FairIR:
         # TODO: To allow zero score assignment, add small epsilon to all zero valued entries to avoid loss of data
         #     : during sparsification
 
-        conflict_sims = encoder.constraint_matrix.T * (encoder.constraint_matrix <= -1).T ## -1 where constraints are -1, 0 else
         forced_matrix = (encoder.constraint_matrix >= 1).T ## 1 where constraints are 1, 0 else
         allowed_sims = encoder.aggregate_score_matrix.transpose() * (encoder.constraint_matrix >= 0).T ## unconstrained sims
-        #weights = conflict_sims + allowed_sims ## R x P ## TODO: sparsify weights, build set of sparse tuples? group by paper?
         weights = allowed_sims
 
         # Sparsify weights
@@ -414,21 +415,12 @@ class FairIR:
             return best
 
     def solve(self):
-        self._log_and_profile('#info FairIR:SOLVE call')
-        """Find a makespan and solve the ILP.
-
-        Run a binary search to find an appropriate makespan and then solve the
-        ILP. If solved optimally or suboptimally then save the solution.
-
-        Args:
-            mn - the minimum feasible makespan (optional).
-            mx - the maximum possible makespan( optional).
-            itr - the number of iterations of binary search for the makespan.
-            log_file - the string path to the log file.
+        """Find a makespan, unless one is configured, and assign the papers.
 
         Returns:
-            The solution as a matrix.
+            The solution as a matrix of paps x revs.
         """
+        self._log_and_profile("#info FairIR:SOLVE call")
         self._validate_input_range()
         if self.makespan <= 0:
             self._log_and_profile('#info FairIR: searching for fairness threshold')
@@ -537,9 +529,10 @@ class FairIR:
                     self._write_infeasible_constraints()
                     raise SolverException(NO_SOLUTION_MESSAGE)
                 infeasible_makespan = self.makespan
-                self.change_makespan(
-                    min(self.find_ms(), 0.9 * infeasible_makespan)
-                )
+                makespan = self.find_ms()
+                if makespan >= infeasible_makespan:
+                    makespan = 0.9 * infeasible_makespan
+                self.change_makespan(makespan)
                 self._log_and_profile(
                     f"#info INFEASIBLE RELAXING FAIRNESS {infeasible_makespan} -> {self.makespan} on {len(self.makespan_constraints)} Papers"
                 )
@@ -552,18 +545,23 @@ class FairIR:
             if not fractional_by_paper:
                 return integral_assignments
             if not can_progress or rounds_left == 0:
+                self._log_stalled(fractional_by_paper)
                 if (
                     self._num_vars(fractional_by_paper) <= MAX_EXACT_VARIABLES
                     or self.makespan <= 0
                 ):
                     break
                 self._log_and_profile(
-                    f"#info PROGRESS STALLED on {len(fractional_by_paper)} papers, too many to solve exactly: DROPPING FAIRNESS {self.makespan}"
+                    f"#info Too many papers to solve exactly: DROPPING FAIRNESS {self.makespan}"
                 )
                 self.change_makespan(0)
                 # Only a round without fairness can make these papers whole.
                 rounds_left += 1
 
+        self.solve_exactly(set(fractional_by_paper), integral_assignments)
+        return integral_assignments
+
+    def _log_stalled(self, fractional_by_paper):
         stalled = {
             int(paper): [(int(reviewer), value) for reviewer, value in pairs]
             for paper, pairs in list(fractional_by_paper.items())[:100]
@@ -571,12 +569,11 @@ class FairIR:
         self._log_and_profile(
             f"#info PROGRESS STALLED on {len(fractional_by_paper)} papers, (reviewer, value) by paper for the first 100: {stalled}"
         )
-        self.solve_exactly(set(fractional_by_paper), integral_assignments)
-        return integral_assignments
 
     def _write_infeasible_constraints(self):
         if self.m.NumVars > MAX_IIS_VARIABLES:
             return
+        self.m.setParam("TimeLimit", IIS_TIME_LIMIT)
         try:
             self.m.computeIIS()
             self.m.write("model.ilp")
