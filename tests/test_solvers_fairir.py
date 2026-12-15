@@ -963,6 +963,10 @@ def test_solvers_fairir_snap(value, expected):
     assert snap(value) == expected
 
 
+# The result of a round that leaves paper 0 fractional and can still progress.
+PROGRESS = ({0: [(0, 0.5), (1, 0.5)]}, True)
+
+
 @pytest.mark.parametrize(
     "max_rounds, progress", [(50, False), (1, False), (1, True)]
 )
@@ -1025,15 +1029,13 @@ def test_solvers_fairir_locks_assignments_that_were_almost_whole():
 
 @pytest.mark.parametrize(
     "results",
-    [[None], [({0: [(0, 0.5), (1, 0.5)]}, True), None]],
-    ids=["only_round", "after_progress"],
+    [[None], [PROGRESS, None], [None, PROGRESS]],
+    ids=["only_round", "after_progress", "before_progress"],
 )
-def test_solvers_fairir_continues_when_last_round_is_infeasible(
-    results, monkeypatch
-):
+def test_solvers_fairir_infeasible_rounds_do_not_count(results, monkeypatch):
     """
     Purpose: A round that only lowers the makespan rounds nothing, so it does
-    not use up the last round.
+    not use up a round.
     """
     monkeypatch.setattr("matcher.solvers.fairir.MAX_EXACT_VARIABLES", 0)
     monkeypatch.setattr("matcher.solvers.fairir.MAX_ROUNDS", len(results))
@@ -1045,6 +1047,22 @@ def test_solvers_fairir_continues_when_last_round_is_infeasible(
 
     assert solver.solve().tolist() == [[1, 0], [0, 1]]
     assert solver.makespan > 0
+
+
+def test_solvers_fairir_rounds_once_after_dropping_fairness(monkeypatch):
+    """
+    Purpose: Dropping fairness in the last round gives one more round, not an
+    unlimited number of them.
+    """
+    monkeypatch.setattr("matcher.solvers.fairir.MAX_EXACT_VARIABLES", 0)
+    monkeypatch.setattr("matcher.solvers.fairir.MAX_ROUNDS", 1)
+    solver = fairir([[0.9, 0.5], [0.2, 0.8]], [1, 1])
+    solver.round_fractional = Mock(side_effect=[PROGRESS, PROGRESS])
+
+    with pytest.raises(RuntimeError, match="too many papers"):
+        solver.solve()
+
+    assert solver.round_fractional.call_count == 2
 
 
 def test_solvers_fairir_infeasible_makespan_always_decreases():
