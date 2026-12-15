@@ -7,6 +7,7 @@ from .core import SolverException
 
 from gurobipy import *
 from scipy import sparse
+from collections import defaultdict
 from itertools import product
 
 # Gurobi returns whole assignments with small errors such as 0.9999999.
@@ -249,27 +250,17 @@ class FairIR:
 
                     remaining_demand = self.coverages[p] - num_forced
 
+                    assigned = quicksum(self._paper_var(i, p) for i in overlap)
+                    constr_name = self.attr_constr_name(name, p)
                     if comparator == '==':
                         adj_bound = bound if remaining_demand >= bound else remaining_demand
-                        self.m.addConstr(
-                            quicksum(self._paper_var(i, p) for i in overlap)
-                            == adj_bound,
-                            self.attr_constr_name(name, p),
-                        )
+                        self.m.addConstr(assigned == adj_bound, constr_name)
                     elif comparator == '>=':
                         adj_bound = bound if remaining_demand >= bound else remaining_demand
-                        self.m.addConstr(
-                            quicksum(self._paper_var(i, p) for i in overlap)
-                            >= adj_bound,
-                            self.attr_constr_name(name, p),
-                        )
+                        self.m.addConstr(assigned >= adj_bound, constr_name)
                     elif comparator == '<=':
                         adj_bound = bound if num_forced <= bound else min(bound + num_forced, self.coverages[p])
-                        self.m.addConstr(
-                            quicksum(self._paper_var(i, p) for i in overlap)
-                            <= adj_bound,
-                            self.attr_constr_name(name, p),
-                        )
+                        self.m.addConstr(assigned <= adj_bound, constr_name)
                 ## Don't call it for every consraint iteration
                 ## self.m.update()
 
@@ -533,10 +524,10 @@ class FairIR:
                 limits.
         """
         integral_assignments = np.full(
-            (self.n_rev, self.n_pap), -1, dtype=np.float16
+            (self.n_rev, self.n_pap), -1, dtype=np.int8
         )
         demand = sum(self.coverages)
-        rounds = MAX_ROUNDS
+        rounds_left = MAX_ROUNDS
         count = 0
         while True:
             result = self.round_fractional(integral_assignments, count)
@@ -552,16 +543,15 @@ class FairIR:
                 self._log_and_profile(
                     f"#info INFEASIBLE RELAXING FAIRNESS {infeasible_makespan} -> {self.makespan} on {len(self.makespan_constraints)} Papers"
                 )
-                # This round locked nothing, so it does not count.
-                rounds += 1
                 continue
 
+            rounds_left -= 1
             fractional_by_paper, can_progress = result
             num_assigned = np.count_nonzero(integral_assignments == 1)
             self._log_and_profile(f"#info PROGRESS {num_assigned}/{demand}")
             if not fractional_by_paper:
                 return integral_assignments
-            if not can_progress or count == rounds:
+            if not can_progress or rounds_left == 0:
                 if (
                     self._num_vars(fractional_by_paper) <= MAX_EXACT_VARIABLES
                     or self.makespan <= 0
@@ -572,7 +562,7 @@ class FairIR:
                 )
                 self.change_makespan(0)
                 # Only a round without fairness can make these papers whole.
-                rounds += 1
+                rounds_left += 1
 
         stalled = {
             int(paper): [(int(reviewer), value) for reviewer, value in pairs]
@@ -692,26 +682,21 @@ class FairIR:
             for i in self.reviewers_by_paper[p]
         }
 
-        constraints, left_sides = {}, {}
+        constraints, left_sides = {}, defaultdict(LinExpr)
         for (i, p), var in exact_vars.items():
             for constraint, coefficient in self._constraints_of(i, p):
-                index = constraint.index
-                if index not in constraints:
-                    constraints[index] = constraint
-                    left_sides[index] = LinExpr()
-                left_sides[index].addTerms(coefficient, var)
+                constraints[constraint.index] = constraint
+                left_sides[constraint.index].addTerms(coefficient, var)
         for p in papers:
             if p in self.makespan_constraints:
                 del constraints[self.makespan_constraints[p].index]
 
         for i in {i for i, _ in exact_vars}:
-            for p in self._papers_assigned_to(i, integral_assignments):
-                if p not in papers:
-                    for constraint, coefficient in self._constraints_of(i, p):
-                        if constraint.index in constraints:
-                            left_sides[constraint.index].addConstant(
-                                coefficient
-                            )
+            assigned = self._papers_assigned_to(i, integral_assignments)
+            for p in set(assigned) - papers:
+                for constraint, coefficient in self._constraints_of(i, p):
+                    if constraint.index in constraints:
+                        left_sides[constraint.index].addConstant(coefficient)
 
         for index, constraint in constraints.items():
             model.addLConstr(

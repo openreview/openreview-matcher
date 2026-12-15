@@ -770,7 +770,7 @@ def test_solvers_fairir_exact_step_is_too_large(
 
     papers = [call.args[0] for call in solver._exact_model.call_args_list]
     assert papers == solved
-    assert bool(solver.makespan > 0) == keeps_fairness
+    assert (solver.makespan > 0) == keeps_fairness
     assert rounds.call_count < 5
 
 
@@ -1047,6 +1047,14 @@ def test_solvers_fairir_snap(value, expected):
 PROGRESS = ({0: [(0, 0.5), (1, 0.5)]}, True)
 
 
+def start_with_rounds(solver, results):
+    round_fractional = solver.round_fractional
+    results = list(results)
+    solver.round_fractional = lambda *args: (
+        results.pop(0) if results else round_fractional(*args)
+    )
+
+
 @pytest.mark.parametrize(
     "max_rounds, progress", [(50, False), (1, False), (1, True)]
 )
@@ -1061,11 +1069,7 @@ def test_solvers_fairir_continues_after_dropping_fairness(
     monkeypatch.setattr("matcher.solvers.fairir.MAX_EXACT_VARIABLES", 0)
     monkeypatch.setattr("matcher.solvers.fairir.MAX_ROUNDS", max_rounds)
     solver = fairir([[0.9, 0.5], [0.2, 0.8]], [1, 1])
-    round_fractional = solver.round_fractional
-    stalled = [({0: [(0, 0.5), (1, 0.5)]}, progress)]
-    solver.round_fractional = lambda *args: (
-        stalled.pop() if stalled else round_fractional(*args)
-    )
+    start_with_rounds(solver, [(PROGRESS[0], progress)])
 
     assert solver.solve().tolist() == [[1, 0], [0, 1]]
     assert solver.makespan == 0
@@ -1120,10 +1124,7 @@ def test_solvers_fairir_infeasible_rounds_do_not_count(results, monkeypatch):
     monkeypatch.setattr("matcher.solvers.fairir.MAX_EXACT_VARIABLES", 0)
     monkeypatch.setattr("matcher.solvers.fairir.MAX_ROUNDS", len(results))
     solver = fairir([[0.9, 0.5], [0.2, 0.8]], [1, 1])
-    round_fractional = solver.round_fractional
-    solver.round_fractional = lambda *args: (
-        results.pop(0) if results else round_fractional(*args)
-    )
+    start_with_rounds(solver, results)
 
     assert solver.solve().tolist() == [[1, 0], [0, 1]]
     assert solver.makespan > 0
