@@ -5,7 +5,6 @@ import logging
 import psutil
 from .core import SolverException
 
-from .basic_gurobi import Basic
 from gurobipy import *
 from scipy import sparse
 from itertools import product
@@ -54,7 +53,7 @@ def is_feasible(model):
     )
 
 
-class FairIR(Basic):
+class FairIR:
     """Fair paper matcher via iterative relaxation.
 
     """
@@ -340,6 +339,11 @@ class FairIR(Basic):
         """Name of the makespan constraint for paper p."""
         return '%s%s' % (self.ms_constr_prefix, p)
 
+    @staticmethod
+    def var_name(i, j):
+        """Name of the variable for reviewer i and paper j."""
+        return f"x_{i},{j}"
+
     def lub_constr_name(self, r):
         """Name of load upper bound constraint for reviewer r."""
         return '%s%s' % (self.load_ub_name, r)
@@ -535,7 +539,6 @@ class FairIR(Basic):
         rounds = MAX_ROUNDS
         count = 0
         while True:
-            had_fairness = bool(self.makespan_constraints)
             result = self.round_fractional(integral_assignments, count)
             count += 1
             if result is None:
@@ -561,7 +564,7 @@ class FairIR(Basic):
             if not can_progress or count == rounds:
                 if (
                     self._num_vars(fractional_by_paper) <= MAX_EXACT_VARIABLES
-                    or not had_fairness
+                    or self.makespan <= 0
                 ):
                     break
                 self._log_and_profile(
@@ -599,7 +602,11 @@ class FairIR(Basic):
         return np.flatnonzero(integral_assignments[reviewer] == 1).tolist()
 
     def _num_vars(self, papers):
-        return sum(len(self.reviewers_by_paper[p]) for p in papers)
+        """Return how many variables the exact model of these papers has."""
+        shortfalls = len(papers) if self.makespan > 0 else 0
+        return shortfalls + sum(
+            len(self.reviewers_by_paper[p]) for p in papers
+        )
 
     def solve_exactly(self, papers, integral_assignments):
         """Solve some papers as an integer program, keeping the others locked.
@@ -666,11 +673,9 @@ class FairIR(Basic):
         for p in neighbors:
             if len(added) == len(papers):
                 break
-            if (
-                num_vars + len(self.reviewers_by_paper[p])
-                <= MAX_EXACT_VARIABLES
-            ):
-                num_vars += len(self.reviewers_by_paper[p])
+            paper_vars = self._num_vars([p])
+            if num_vars + paper_vars <= MAX_EXACT_VARIABLES:
+                num_vars += paper_vars
                 added.add(p)
         return papers | (added or {neighbors[0]})
 
