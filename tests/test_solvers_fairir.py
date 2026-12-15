@@ -761,11 +761,14 @@ def test_solvers_fairir_exact_step_is_too_large(
         "matcher.solvers.fairir.MAX_EXACT_VARIABLES", max_variables
     )
     solver = solver_with_locked_paper()
+    solver._exact_model = Mock(wraps=solver._exact_model)
     rounds = count_rounds(solver)
 
     with pytest.raises(RuntimeError, match="too many papers"):
         solver.solve()
 
+    papers = [call.args[0] for call in solver._exact_model.call_args_list]
+    assert papers == ([{0}] if keeps_fairness else [])
     assert bool(solver.makespan > 0) == keeps_fairness
     assert rounds.call_count < 5
 
@@ -827,7 +830,8 @@ def test_solvers_fairir_paper_without_reviewers(
 @pytest.mark.parametrize("makespan", [0, 0.5])
 def test_solvers_fairir_gurobi_failure(makespan):
     """
-    Purpose: A failure of Gurobi is not reported as a match without solution.
+    Purpose: A failure of Gurobi is not reported as a match without solution,
+    and stops the search for the makespan too.
     """
     solver = fairir([[0.9, 0.5]], [1], thresh=makespan)
     # Gurobi frees a model that nothing refers to.
@@ -835,6 +839,8 @@ def test_solvers_fairir_gurobi_failure(makespan):
 
     with pytest.raises(RuntimeError, match="status NUMERIC"):
         solver.solve()
+
+    assert solver.m.optimize.call_count == 1
 
 
 def test_solvers_fairir_exact_step_uses_best_solution_in_time():
