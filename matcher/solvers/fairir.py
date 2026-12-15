@@ -532,10 +532,9 @@ class FairIR(Basic):
             (self.n_rev, self.n_pap), -1, dtype=np.float16
         )
         demand = sum(self.coverages)
-        fractional_by_paper = {}
         rounds = MAX_ROUNDS
         count = 0
-        while count < rounds:
+        while True:
             had_fairness = bool(self.makespan_constraints)
             result = self.round_fractional(integral_assignments, count)
             count += 1
@@ -550,6 +549,8 @@ class FairIR(Basic):
                 self._log_and_profile(
                     f"#info INFEASIBLE RELAXING FAIRNESS {infeasible_makespan} -> {self.makespan} on {len(self.makespan_constraints)} Papers"
                 )
+                # This round locked nothing, so it does not count.
+                rounds += 1
                 continue
 
             fractional_by_paper, can_progress = result

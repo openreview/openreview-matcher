@@ -1023,6 +1023,30 @@ def test_solvers_fairir_locks_assignments_that_were_almost_whole():
     assert solver.lp_vars[0][0].LB == 1
 
 
+@pytest.mark.parametrize(
+    "results",
+    [[None], [({0: [(0, 0.5), (1, 0.5)]}, True), None]],
+    ids=["only_round", "after_progress"],
+)
+def test_solvers_fairir_continues_when_last_round_is_infeasible(
+    results, monkeypatch
+):
+    """
+    Purpose: A round that only lowers the makespan rounds nothing, so it does
+    not use up the last round.
+    """
+    monkeypatch.setattr("matcher.solvers.fairir.MAX_EXACT_VARIABLES", 0)
+    monkeypatch.setattr("matcher.solvers.fairir.MAX_ROUNDS", len(results))
+    solver = fairir([[0.9, 0.5], [0.2, 0.8]], [1, 1])
+    round_fractional = solver.round_fractional
+    solver.round_fractional = lambda *args: (
+        results.pop(0) if results else round_fractional(*args)
+    )
+
+    assert solver.solve().tolist() == [[1, 0], [0, 1]]
+    assert solver.makespan > 0
+
+
 def test_solvers_fairir_infeasible_makespan_always_decreases():
     """
     Purpose: The search can return a makespan that has just been infeasible.
