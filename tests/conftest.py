@@ -139,40 +139,6 @@ def initialize_superuser():
     return client, client_v2
 
 
-def create_user(email, first, last, alternates=[], institution=None):
-    client = openreview.Client(baseurl="http://localhost:3000")
-    assert client is not None, "Client is none"
-    fullname = f'{first} {last}'
-    dob = default_dob()
-    res = client.register_user(
-        email=email, fullname=fullname, password=strong_password, dob=dob
-    )
-    username = res.get("id")
-    assert res, "Res i none"
-    profile_content = {
-        "names": [{"first": first, "last": last, "username": username}],
-        "emails": [email] + alternates,
-        "preferredEmail": "info@openreview.net"
-        if email == "openreview.net"
-        else email,
-        ## Activation replaces the stored content wholesale, so the dob saved at registration has
-        ## to be repeated here. It is write-once, so it must be the same value.
-        "dob": dob,
-    }
-    if institution:
-        profile_content["history"] = [
-            {
-                "position": "PhD Student",
-                "start": 2017,
-                "end": None,
-                "institution": {"domain": institution},
-            }
-        ]
-    res = client.activate_user(email, profile_content)
-    assert res, "Res i none"
-    return client
-
-
 def clean_start_conference_v2(
     openreview_client,
     conference_id,
@@ -418,13 +384,15 @@ def create_user(email, first, last, alternates=[], institution=None, fullname=No
         ## to be repeated here. It is write-once, so it must be the same value.
         'dob': dob,
     }
+    institution_domain = institution if institution else email.split('@')[1]
     profile_content['history'] = [{
         'position': 'PhD Student',
         'start': 2017,
         'end': None,
         'institution': {
+            'name': institution_domain,
             'country': 'US',
-            'domain': institution if institution else email.split('@')[1],
+            'domain': institution_domain,
         }
     }]
     res = client.activate_user(email, profile_content)
