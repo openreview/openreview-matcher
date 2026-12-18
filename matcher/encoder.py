@@ -4,10 +4,15 @@ Responsible for:
 2) decoding the result of the matcher and translating into OpenReview objects.
 """
 
-from collections import defaultdict, namedtuple
-import numpy as np
-import json
+from collections import defaultdict
+from functools import cached_property
 import logging
+
+import numpy as np
+
+CONSTRAINT_DTYPE = np.int8
+MIN_CONSTRAINT = int(np.iinfo(CONSTRAINT_DTYPE).min)
+MAX_CONSTRAINT = int(np.iinfo(CONSTRAINT_DTYPE).max)
 
 
 def _score_to_cost(score, scaling_factor=100):
@@ -25,6 +30,24 @@ class EncoderError(Exception):
     pass
 
 
+def encode_constraint(value):
+    """Convert a constraint to an integer that fits the constraint matrix."""
+    try:
+        constraint = float(value)
+    except (TypeError, ValueError, OverflowError):
+        constraint = float("nan")
+    if (
+        not constraint.is_integer()
+        or not MIN_CONSTRAINT <= constraint <= MAX_CONSTRAINT
+    ):
+        raise EncoderError(
+            "Constraint {} must be a whole number between {} and {}".format(
+                value, MIN_CONSTRAINT, MAX_CONSTRAINT
+            )
+        )
+    return int(constraint)
+
+
 class Encoder:
     """
      Responsible for keeping track of paper and reviewer indexes.
@@ -39,11 +62,17 @@ class Encoder:
      - `constraints`:
          a list of triples, formatted as follows:
          (<str paper_ID>, <str reviewer_ID>, <int [-1, 0, or 1]>)
+         OR a (papers, reviewers) int8 matrix of those values.
 
      - `scores_by_type`:
-         a dict, keyed on string IDs representing score 'types',
-         where each value is a list of triples, formatted as follows:
+         a mapping, keyed on string IDs representing score 'types',
+         where each value is a (papers, reviewers) matrix of scores
+         OR a dict with an optional "default" score and a list of "edges",
+         which are triples formatted as follows:
          (<str paper_ID>, <str reviewer_ID>, <float score>)
+         Matrix rows and columns follow the order of `papers` and `reviewers`.
+         Each value is read once and released before the next one is read,
+         so a mapping that loads its matrices on access keeps one in memory.
 
     - `weight_by_type`:
          a dict, keyed on string IDs that match those in `scores_by_type`,
@@ -100,22 +129,6 @@ class Encoder:
 
         self.matrix_shape = (len(self.papers), len(self.reviewers))
 
-        self.logger.debug("Init score matrices")
-        self.score_matrices = {
-            score_type: self._encode_scores(scores)
-            for score_type, scores in scores_by_type.items()
-        }
-
-        with_normalization_matrices = {}
-        without_normalization_matrices = {}
-
-        self.logger.debug("Init normalization matricies")
-        for score_type, scores in self.score_matrices.items():
-            if score_type in normalization_types:
-                with_normalization_matrices[score_type] = scores
-            else:
-                without_normalization_matrices[score_type] = scores
-
         self.logger.debug("Init conflicts")
         self.constraint_matrix = self._encode_constraints(constraints)
         self.prob_limit_matrix = self._encode_probability_limits(
@@ -151,49 +164,87 @@ class Encoder:
                 })
         self.attribute_constraints = constraints_list
 
-        # don't use numpy.sum() here. it will collapse the matrices into a single value.
-        self.aggregate_score_matrix = np.full(
-            self.matrix_shape, 0, dtype=float
+        self.logger.debug("Init score matrices")
+        self.aggregate_score_matrix = self._aggregate_scores(
+            scores_by_type, weight_by_type, normalization_types
         )
 
-        if without_normalization_matrices:
-            self.aggregate_score_matrix = sum(
-                [
-                    scores * weight_by_type[score_type]
-                    for score_type, scores in without_normalization_matrices.items()
-                ]
+    @cached_property
+    def cost_matrix(self):
+        return _score_to_cost(self.aggregate_score_matrix)
+
+    def _aggregate_scores(
+        self, scores_by_type, weight_by_type, normalization_types
+    ):
+        """
+        Return the weighted sum of all the scores. Score types in
+        `normalization_types` contribute their weighted average over the types
+        with a non-zero score instead.
+        """
+        normalized_types = [
+            score_type
+            for score_type in scores_by_type
+            if score_type in normalization_types
+        ]
+        total = np.zeros(self.matrix_shape)
+
+        for score_type in scores_by_type:
+            if score_type not in normalized_types:
+                self._add_weighted(
+                    total,
+                    scores_by_type[score_type],
+                    weight_by_type[score_type],
+                )
+
+        if normalized_types:
+            normalized_total = np.zeros(self.matrix_shape)
+            normalized_weights = np.zeros(self.matrix_shape)
+            for score_type in normalized_types:
+                self._add_weighted(
+                    normalized_total,
+                    scores_by_type[score_type],
+                    weight_by_type[score_type],
+                    normalized_weights,
+                )
+            for row, row_total, row_weights in zip(
+                total, normalized_total, normalized_weights
+            ):
+                normalizer = np.divide(
+                    1,
+                    row_weights,
+                    out=np.zeros_like(row_weights),
+                    where=row_weights != 0,
+                )
+                row += normalizer * row_total
+
+        return total
+
+    def _add_weighted(self, total, scores, weight, weights=None):
+        """
+        Add the weighted scores to `total` and, where a score is not zero, its
+        weight to `weights`. Goes row by row because a weighted copy of the
+        whole matrix would take as much memory as the matrix itself.
+        """
+        matrix = self._encode_scores(scores)
+        for index, row in enumerate(matrix):
+            total[index] += row * weight
+            if weights is not None:
+                weights[index] += (row != 0) * weight
+
+    def _check_shape(self, matrix):
+        if matrix.shape != self.matrix_shape:
+            raise EncoderError(
+                "Matrix of shape {} must be papers x reviewers: {}".format(
+                    matrix.shape, self.matrix_shape
+                )
             )
-
-        if with_normalization_matrices:
-            self.aggregate_score_matrix += self._normalize(
-                weight_by_type, with_normalization_matrices
-            )
-
-        self.cost_matrix = _score_to_cost(self.aggregate_score_matrix)
-
-    def _normalize(self, weight_by_type, with_normalization_matrices):
-
-        indicator = {
-            score_type: scores != 0.0
-            for score_type, scores in with_normalization_matrices.items()
-        }
-        sum_of_weights = sum(
-            [
-                indicator * weight_by_type[score_type]
-                for score_type, indicator in indicator.items()
-            ]
-        )
-        normalizer = np.where(sum_of_weights == 0, 0, 1 / sum_of_weights)
-
-        return normalizer * sum(
-            [
-                scores * weight_by_type[score_type]
-                for score_type, scores in with_normalization_matrices.items()
-            ]
-        )
 
     def _encode_scores(self, scores):
         """return a matrix containing unweighted scores."""
+        if isinstance(scores, np.ndarray):
+            self._check_shape(scores)
+            return np.asarray(scores, dtype=float)
+
         default = scores.get("default", 0)
         edges = scores.get("edges", [])
         score_matrix = np.full(self.matrix_shape, default, dtype=float)
@@ -211,23 +262,34 @@ class Encoder:
         """
         return a matrix containing constraint values. label should have no bearing on the outcome.
         """
-        constraint_matrix = np.full(self.matrix_shape, 0, dtype=int)
+        if isinstance(constraints, np.ndarray):
+            self._check_shape(constraints)
+            if constraints.dtype != CONSTRAINT_DTYPE:
+                raise EncoderError(
+                    "Constraint matrix must be {}, not {}".format(
+                        np.dtype(CONSTRAINT_DTYPE), constraints.dtype
+                    )
+                )
+            return constraints
+
+        constraint_matrix = np.zeros(self.matrix_shape, dtype=CONSTRAINT_DTYPE)
         for forum, user, constraint in constraints:
             coordinates = (
                 self.index_by_forum[forum],
                 self.index_by_user[user],
             )
-            constraint_matrix[coordinates] = constraint
+            constraint_matrix[coordinates] = encode_constraint(constraint)
 
         return constraint_matrix
 
     def _encode_probability_limits(self, probability_limits):
         """
-        return a matrix containing probability limits
+        return a matrix containing probability limits, which is a read-only
+        view of a single value when all the pairs have the same limit
         """
         if isinstance(probability_limits, float):
-            prob_limit_matrix = np.full(
-                self.matrix_shape, probability_limits, dtype=float
+            prob_limit_matrix = np.broadcast_to(
+                probability_limits, self.matrix_shape
             )
         else:  # list of tuples
             prob_limit_matrix = np.full(

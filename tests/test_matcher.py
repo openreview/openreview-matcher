@@ -4,6 +4,7 @@ Verifies that custom loads are being used correctly in the matcher.
 """
 import itertools
 import random
+import re
 import pytest
 import logging
 from numpy import testing as nptest
@@ -174,3 +175,40 @@ def test_matcher_fairflow_fixed_input():
     )
     assert test_fairflow_matcher.assignments
     assert test_fairflow_matcher.alternates
+
+
+def test_matcher_logs_memory_after_encoding_and_solving(caplog):
+    matcher = Matcher(
+        {
+            "reviewers": ["reviewer1"],
+            "papers": ["paper1"],
+            "scores_by_type": {
+                "affinity": {"edges": [("paper1", "reviewer1", 0.5)]}
+            },
+            "weight_by_type": {"affinity": 1},
+            "minimums": [1],
+            "maximums": [1],
+            "demands": [1],
+        },
+        solver_class="MinMax",
+    )
+
+    with caplog.at_level(logging.INFO):
+        matcher.run()
+
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("Memory after")
+    ]
+    assert len(messages) == 2
+    for message, stage in zip(messages, ["encoding", "solving"]):
+        match = re.fullmatch(
+            r"Memory after {}: (\d+\.\d\d) GiB, peak (\d+\.\d\d) GiB".format(
+                stage
+            ),
+            message,
+        )
+        current, peak = map(float, match.groups())
+        assert 0 < current <= peak + 0.01
+        assert peak < 100

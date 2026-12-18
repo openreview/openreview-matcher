@@ -14,6 +14,7 @@ from .solvers import (
     PerturbedMaximizationSolver
 )
 from .encoder import Encoder
+from .memory import log_memory
 
 SOLVER_MAP = {
     "MinMax": MinMaxSolver,
@@ -174,6 +175,8 @@ class Matcher:
                 logger=self.logger,
             )
 
+            log_memory(self.logger, "encoding")
+
             self.logger.debug("Preparing solver")
 
             # solver
@@ -191,6 +194,7 @@ class Matcher:
 
             self.logger.debug("Solving solver")
             solution = solver.solve()
+            log_memory(self.logger, "solving")
 
             self.logger.debug(
                 "Complete solver run took {} seconds".format(
