@@ -49,7 +49,9 @@ For more information, see [this paper](https://arxiv.org/abs/1905.11924v1)
 
 FairIR solver finds a solution in the same way that FairFlow does. Both solvers address the issue of maximizing the global aggregate scores of all assignments, by requiring that the sum of the scores between a paper and its reviewers is at least some number (fairness threshold). This threshold is found through a binary search between the highest possible sum of scores for a paper and zero.
 
-Our implementation is optimized by reducing the problem size and relaxing the fairness to speed up the matching. To reduce the space taken up by the affinity matrix, OpenReview only stores the top K scores for each reviewer and paper leading to a sparse matrix. We only initialize matcher variables between reviewer-paper pairs that have scores, which shrinks the problem. Progress in the matching could also stall if the matcher tries to maintain the fairness threshold, so the threshold moves closer to zero each time the matching stalls.
+Our implementation is optimized by reducing the problem size and relaxing the fairness to speed up the matching. To reduce the space taken up by the affinity matrix, OpenReview only stores the top K scores for each reviewer and paper leading to a sparse matrix. We only initialize matcher variables between reviewer-paper pairs that have scores, which shrinks the problem. The matcher solves the problem with fractional assignments first and rounds them in several steps, dropping the fairness threshold of papers that keep 2 or 3 fractional reviewers.
+
+Rounding can stall, for example when attribute constraints overlap (a limit on students and a limit per country). The papers that stall are then solved exactly, with whole assignments, while the others stay as they are unless their reviewers are needed to find a solution. All the limits still apply. Fairness is given up only as much as needed, or entirely when too many papers stall to solve them exactly.
 
 ### Randomized Solver
 
