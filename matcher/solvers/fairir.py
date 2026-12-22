@@ -608,6 +608,14 @@ class FairIR:
                 solution.
         """
         while papers:
+            if (
+                self.makespan > 0
+                and self._num_vars(papers) > MAX_EXACT_VARIABLES
+            ):
+                self._log_and_profile(
+                    f"#info Too many papers to solve exactly: DROPPING FAIRNESS {self.makespan}"
+                )
+                self.change_makespan(0)
             num_vars = self._num_vars(papers)
             self._log_and_profile(
                 f"#info FairIR:SOLVE_EXACTLY papers={len(papers)} variables={num_vars} makespan={self.makespan}"
