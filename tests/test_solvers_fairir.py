@@ -389,6 +389,36 @@ def count_rounds(solver):
     return solver.round_fractional
 
 
+class CountingModel:
+    def __init__(self, model):
+        self.model = model
+        self.solves = 0
+
+    def optimize(self):
+        self.solves += 1
+        self.model.optimize()
+
+    def __getattr__(self, name):
+        return getattr(self.model, name)
+
+
+def test_solvers_fairir_find_ms_checks_every_solve(monkeypatch):
+    """
+    Purpose: The search for the makespan checks the status of every LP it
+    solves, and solves none whose result it does not use.
+    """
+    checked = Mock(wraps=is_feasible)
+    monkeypatch.setattr("matcher.solvers.fairir.is_feasible", checked)
+    solver = solver_with_locked_paper()
+    solver.m = CountingModel(solver.m)
+
+    makespan = solver.find_ms()
+
+    assert makespan == pytest.approx(0.896484375)
+    assert solver.m.solves == 10
+    assert checked.call_count == 10
+
+
 @pytest.mark.parametrize(
     "scores", [[0.9, 0.9, 0.9, 0.1], [0.1, 0.1, 0.1, -0.9]]
 )

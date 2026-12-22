@@ -389,24 +389,20 @@ class FairIR:
         mx = np.max(self.weights) * np.max(self.coverages)
         ms = mx
         best = None
-        self.change_makespan(ms)
-        start = time.time()
-        self.m.optimize()
-        self._log_and_profile('#info FairIR:Time to solve %s' % (time.time() - start))
         for i in range(10):
+            self.change_makespan(ms)
+            start = time.time()
+            self.m.optimize()
+            self._log_and_profile('#info FairIR:Time to solve %s' % (time.time() - start))
             self._log_and_profile('#info FairIR:ITERATION %s ms %s' % (i, ms))
             if not is_feasible(self.m):
                 mx = ms
                 ms -= (ms - mn) / 2.0
             else:
-                assert(best is None or ms >= best)
+                assert best is None or ms >= best
                 best = ms
                 mn = ms
                 ms += (mx - ms) / 2.0
-            self.change_makespan(ms)
-            start = time.time()
-            self.m.optimize()
-            self._log_and_profile('#info FairIR:Time to solve %s' % (time.time() - start))
         self._log_and_profile(f'#info RETURN FairIR:FIND_MS call ms={best}')
 
         if best is None:
