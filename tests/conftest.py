@@ -159,6 +159,7 @@ def clean_start_conference_v2(
             openreview.stages.SubmissionStage.Readers.REVIEWERS_ASSIGNED
         ],
         due_date=now + datetime.timedelta(minutes=10),
+        remove_fields=["pdf"],
         withdrawn_submission_reveal_authors=True,
         desk_rejected_submission_reveal_authors=True,
     )
@@ -200,7 +201,6 @@ def clean_start_conference_v2(
                         "abstract": {"value": f"Paper abstract &{paper_number}"},
                         "authors": {"value": authors},
                         "authorids": {"value": authorids},
-                        "pdf": {"value": "/pdf/" + "p" * 40 + ".pdf"},
                         "keywords": {"value": ["Keyword1", "Keyword2"]},
                     }
                 ),
