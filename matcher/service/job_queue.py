@@ -54,6 +54,9 @@ def queue_options(config):
             "db": config["REDIS_DB"],
             "username": config["REDIS_USERNAME"],
             "password": config["REDIS_PASSWORD"],
+            # Must exceed BullMQ's longest idle wait (10s), or redis-py aborts
+            # the wait and backs off, which delays jobs and worker shutdown.
+            "socket_timeout": 30,
         },
     }
 

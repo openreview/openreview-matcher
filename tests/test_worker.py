@@ -5,7 +5,7 @@ import time
 import types
 
 import pytest
-from bullmq import Queue, UnrecoverableError
+from bullmq import Queue, UnrecoverableError, Worker
 from openreview import openreview
 
 from matcher.service import create_app
@@ -259,6 +259,20 @@ def test_solving_does_not_configure_the_root_logger():
 def test_subprocess_finishes_despite_stop_signals():
     result = asyncio.run(run_in_subprocess(survive_stop_signals, (), 30))
     assert result == "finished"
+
+
+def test_idle_wait_ends_before_the_redis_timeout():
+    app = create_app(config={"LOG_FILE": "pytest.log"})
+
+    async def redis_timeout_and_longest_wait():
+        worker = Worker(
+            MATCHING_QUEUE, None, {**queue_options(app.config), "autorun": False}
+        )
+        redis_options = worker.bclient.connection_pool.connection_kwargs
+        return redis_options["socket_timeout"], worker.maximumBlockTimeout
+
+    redis_timeout, longest_wait = asyncio.run(redis_timeout_and_longest_wait())
+    assert redis_timeout > longest_wait
 
 
 def test_worker_closed_before_running_does_not_start():
